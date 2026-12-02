@@ -16,7 +16,7 @@ which has to precede any readiness or buffer-done arrival.
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
 
 import cutlass
 import cutlass.cute as cute
@@ -27,6 +27,7 @@ from cutlass.utils import LayoutEnum, block_copy
 
 from ._compat.gemm_sm100 import GemmDefaultSm100, VarlenArguments
 from ._bwd_device_helpers import named_barrier_sync_unaligned
+
 
 TILE_M = 256
 CTA_B_ROWS = 128
@@ -173,12 +174,18 @@ class _Bf16Gemm(GemmDefaultSm100):
         assert self.d_dtype is self.d_dtype_expected
         assert self.use_2cta_instrs
         assert self.cta_tile_shape_mnk == (CTA_M, TILE_N, K_TILE)
-        assert cute.cosize(self.a_smem_layout_staged.outer) == (AB_STAGES * CTA_M * K_TILE)
-        assert cute.cosize(self.b_smem_layout_staged.outer) == (AB_STAGES * CTA_B_ROWS * K_TILE)
+        assert cute.cosize(self.a_smem_layout_staged.outer) == (
+            AB_STAGES * CTA_M * K_TILE
+        )
+        assert cute.cosize(self.b_smem_layout_staged.outer) == (
+            AB_STAGES * CTA_B_ROWS * K_TILE
+        )
         # store_acc_all walks the CTA tile as eight D subtiles rotating through epi_stages staging
         # tiles of the arena's D region; an FP32 D keeps one where a BF16 one keeps three.
-        assert cute.size(cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile).shape[1]) == 8
-        assert (cute.cosize(self.epi_smem_layout_staged.outer) * self.d_dtype.width // 8) <= D_BYTES
+        assert cute.size(cute.zipped_divide(
+            cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile).shape[1]) == 8
+        assert (cute.cosize(self.epi_smem_layout_staged.outer)
+                * self.d_dtype.width // 8) <= D_BYTES
 
 
 class _Bf16GemmFp32D(_Bf16Gemm):
@@ -197,7 +204,6 @@ class _Bf16GemmFp32D(_Bf16Gemm):
 # GemmDefaultSm100.load_tma / mma / epi_load_acc_subtile; only the D-tile store paths
 # below are hand-written (eight subtile stores through the D staging tiles).
 
-
 @cute.jit
 def _is_store_warp(thread: Int32):
     """Whether this thread's warp (warp 0) issues the D stores and waits for them, as a warp-uniform value.
@@ -211,7 +217,8 @@ def _is_store_warp(thread: Int32):
 
 
 @cute.jit
-def store_acc_all(collective, registers, tiled_copy_r2s, tRS_sD, copy_D, thread: Int32, copy_D_add=None, first_contribution: Int32 = 1):
+def store_acc_all(collective, registers, tiled_copy_r2s, tRS_sD, copy_D,
+                  thread: Int32, copy_D_add=None, first_contribution: Int32 = 1):
     """Stores the CTA's D tile, held in ``registers``, as eight subtiles through the D staging
     tiles.  ``copy_D`` is the plain store; with ``copy_D_add`` (a Wgrad) a ``first_contribution``
     stores plainly and every other one reduce-adds.
@@ -225,20 +232,28 @@ def store_acc_all(collective, registers, tiled_copy_r2s, tRS_sD, copy_D, thread:
     in_flight = collective.epi_stages - 1
     is_store_warp = _is_store_warp(thread)
     for subtile in cutlass.range_constexpr(8):
-        if is_store_warp:
-            cute.arch.cp_async_bulk_wait_group(in_flight, read=True)
-        named_barrier_sync_unaligned(collective.epilogue_barrier)
-        cute.copy(tiled_copy_r2s, registers[None, None, None, subtile], tRS_sD[None, None, None, subtile % collective.epi_stages])
+        # The trailing wait_group(0) + barrier_4 guarantees all epi_stages staging tiles are free
+        # on entry to the next task (and on the first task no stores are in flight), so the first
+        # epi_stages subtiles need no wait_group or entry barrier before writing shared memory.
+        if cutlass.const_expr(subtile >= collective.epi_stages):
+            if is_store_warp:
+                cute.arch.cp_async_bulk_wait_group(in_flight, read=True)
+            named_barrier_sync_unaligned(collective.epilogue_barrier)
+        cute.copy(tiled_copy_r2s, registers[None, None, None, subtile],
+                  tRS_sD[None, None, None, subtile % collective.epi_stages])
         cute.arch.fence_view_async_shared()
         named_barrier_sync_unaligned(collective.epilogue_barrier)
         if is_store_warp:
             if cutlass.const_expr(copy_D_add is not None):
                 if first_contribution != Int32(0):
-                    copy_D(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile), cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+                    copy_D(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile),
+                           cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
                 else:
-                    copy_D_add(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile), cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+                    copy_D_add(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile),
+                               cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
             else:
-                copy_D(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile), cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+                copy_D(src_idx=subtile % collective.epi_stages, dst_idx=(0, subtile),
+                       cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
             cute.arch.cp_async_bulk_commit_group()
     if is_store_warp:
         cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -246,7 +261,8 @@ def store_acc_all(collective, registers, tiled_copy_r2s, tRS_sD, copy_D, thread:
 
 
 @cute.jit
-def store_acc_fp32(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAcc, tRS_rD, tRS_sD, copy_D_add, thread: Int32, acc_pipeline, acc_consumer_state):
+def store_acc_fp32(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAcc, tRS_rD,
+                   tRS_sD, copy_D_add, thread: Int32, acc_pipeline, acc_consumer_state):
     """The epilogue of a Wgrad accumulating into a float32 main_grad: eight reduce-adds.
 
     The Tensor Core accumulator is FP32 already, so a float32 main_grad never sees a bfloat16
@@ -261,7 +277,8 @@ def store_acc_fp32(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAc
     assert collective.epi_stages == 1
     is_store_warp = _is_store_warp(thread)
     for subtile in cutlass.range_constexpr(8):
-        collective.epi_load_acc_subtile(tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAcc, tRS_rD, (0, subtile), acc_pipeline, acc_consumer_state, 7)
+        collective.epi_load_acc_subtile(tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAcc,
+                                        tRS_rD, (0, subtile), acc_pipeline, acc_consumer_state, 7)
         if is_store_warp:
             cute.arch.cp_async_bulk_wait_group(0, read=True)
         named_barrier_sync_unaligned(collective.epilogue_barrier)
@@ -269,7 +286,8 @@ def store_acc_fp32(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAc
         cute.arch.fence_view_async_shared()
         named_barrier_sync_unaligned(collective.epilogue_barrier)
         if is_store_warp:
-            copy_D_add(src_idx=0, dst_idx=(0, subtile), cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+            copy_D_add(src_idx=0, dst_idx=(0, subtile),
+                       cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
             cute.arch.cp_async_bulk_commit_group()
     if is_store_warp:
         cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -283,4 +301,5 @@ def finish_store(thread: Int32):
         cute.arch.cp_async_bulk_wait_group(0, read=False)
 
 
-__all__ = ["_Bf16Gemm", "_is_store_warp", "_make_tma_block_load_fn", "store_acc_all", "store_acc_fp32", "finish_store"]
+__all__ = ["_Bf16Gemm", "_is_store_warp", "_make_tma_block_load_fn", "store_acc_all", "store_acc_fp32",
+           "finish_store"]

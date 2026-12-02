@@ -70,24 +70,24 @@ from ._arch import TARGET_ARCH, TARGET_CAPABILITY, check_device
 TENSORMAP_BYTES: Final = 128
 # 2 x (7 + 7): the seven e4m3 A operands (x, dY, d_gate, d_up and the transposed dY, d_gate, d_up), the seven B
 # operands (gate, up, down^T, gate^T, up^T, hidden^T, x^T) and one scale tensor for each of the fourteen.
-ROUTED_TENSORMAPS: Final = 28
+ROUTED_TENSORMAPS: Final = 38
 
 
 _CODEGEN_EPOCH: Final = (
     "mxfp8-bwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-bf16gateup-wgrad-segment-order"
-    "-ring-slots-one-stream-segment-wgrad-commoneloop"
+    "-ring-slots-one-stream-segment-wgrad-commoneloop-dswiglu-epilogue-stream-interleave-deadprune-s2-wgrad3to1-replay2to1-episkip3-fusedsharedswiglu-v1"
 )
-_ABI_EPOCH: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata-one-stream-head" "-tensormaps-bf16-gate-up-context-v9"
+_ABI_EPOCH: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata-one-stream-head" "-tensormaps38-bf16-gate-up-context-v11"
 # The backward of a gate_up_context="mxfp8" forward (the e4m3 / scale Gate / Up context).
 _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
     "mxfp8-bwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-wgrad-segment-order"
-    "-ring-slots-one-stream-segment-wgrad-commoneloop"
+    "-ring-slots-one-stream-segment-wgrad-commoneloop-minibatch-swiglu-wait-stream-interleave-deadprune-s2-wgrad3to1-episkip3-v1"
 )
-_ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata" "-one-stream-head-tensormaps-v8"
+_ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata" "-one-stream-head-tensormaps38-v10"
 
 _EXECUTOR_CACHE: dict[tuple[object, ...], object] = {}
 _EXECUTOR_CACHE_DEVICES: set[int] = set()
@@ -308,7 +308,7 @@ def mxfp8_bwd_counter_lengths(
         routed_row_blocks,
         minibatches,
         3 * num_local_experts * column_blocks * -(-routed_hidden_size // 256),
-        minibatches,
+        2 * minibatches,  # + the CuTe DSL kernel's SwiGLU-backward minibatch words
         minibatches,
     )
 
@@ -1273,6 +1273,10 @@ def backward_mxfp8(
     ):
         # Addresses are not part of the signature: the ownership and alignment checks stay per call.
         raise ValueError("the workspace pointer lists must own the local buffers and every input " "must be 16-byte aligned")
+    hidden_t = context.get("hidden_fp8_t_routed")
+    if hidden_t is not None and hidden_t.data_ptr() % 32:
+        # The BF16 context's SwiGLU backward stores w * Hidden there with 32-byte stores (st.global.v8).
+        raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
     device_index = workspace.device.index if workspace.device.index is not None else _current_device_index()
     if _current_device_index() != device_index:
         raise RuntimeError("the workspace CUDA device must be current")

@@ -63,11 +63,14 @@ def descriptor_argument(descriptors: cute.Pointer, expert: Int32) -> cute.Pointe
     signature"), with the whole module dumped and no mention of the call site.  CUTLASS's own
     grouped GEMMs make the same distinction: GMEM to update a descriptor, generic to use one.
     """
-    return _MANAGER.get_tensormap_ptr(descriptors + Int64(expert) * Int64(BYTES_PER_DESCRIPTOR), _cute_ir.AddressSpace.generic)
+    return _MANAGER.get_tensormap_ptr(
+        descriptors + Int64(expert) * Int64(BYTES_PER_DESCRIPTOR),
+        _cute_ir.AddressSpace.generic)
 
 
 @cute.kernel
-def _build(atom: cute.CopyAtom, addresses: cute.Tensor, descriptors: cute.Pointer, num_experts: Int32):
+def _build(atom: cute.CopyAtom, addresses: cute.Tensor, descriptors: cute.Pointer,
+           num_experts: Int32):
     """Seed each expert's descriptor from the atom, then point it at that expert's allocation.
 
     One thread does all of them: the array is tiny and this runs once per call, not per tile.
@@ -99,7 +102,10 @@ def _build(atom: cute.CopyAtom, addresses: cute.Tensor, descriptors: cute.Pointe
             cpasync.copy_tensormap(atom, descriptor_for(descriptors, expert))
             # The seed has to land before the address is written over it.
             _MANAGER.fence_tensormap_initialization()
-            base = cute.make_tensor(cute.recast_ptr(descriptors + Int64(expert) * Int64(BYTES_PER_DESCRIPTOR), dtype=Int64), cute.make_layout(1))
+            base = cute.make_tensor(
+                cute.recast_ptr(descriptors + Int64(expert) * Int64(BYTES_PER_DESCRIPTOR),
+                                dtype=Int64),
+                cute.make_layout(1))
             base[0] = addresses[expert]
         # The release belongs to the writer, so it is issued by the thread that did the writing.
         cpasync.fence_tma_desc_release()
@@ -119,7 +125,8 @@ def acquire_descriptors(descriptors: cute.Pointer, num_experts: Int32) -> None:
 
 
 @cute.jit
-def operand_descriptors(descriptors: cute.Pointer, num_experts: Int32, index: cutlass.Constexpr[int]) -> cute.Pointer:
+def operand_descriptors(descriptors: cute.Pointer, num_experts: Int32,
+                        index) -> cute.Pointer:
     """The array of one operand, in a buffer holding ``num_experts`` descriptors per operand.
 
     One pointer and this indexing, rather than one kernel parameter per operand: the MXFP8
@@ -129,7 +136,8 @@ def operand_descriptors(descriptors: cute.Pointer, num_experts: Int32, index: cu
     return descriptors + Int64(index) * Int64(num_experts) * Int64(BYTES_PER_DESCRIPTOR)
 
 
-def build_routed_descriptors(atoms, addresses: cute.Tensor, descriptors: cute.Pointer, num_experts: Int32, stream):
+def build_routed_descriptors(atoms, addresses: cute.Tensor, descriptors: cute.Pointer,
+                             num_experts: Int32, stream):
     """Fill ``descriptors`` with one TMA descriptor per operand and expert.
 
     A plain Python function, not a ``@cute.jit`` one: the DSL flattens a jit function's
@@ -142,12 +150,13 @@ def build_routed_descriptors(atoms, addresses: cute.Tensor, descriptors: cute.Po
     launch per operand, each a single warp -- they are tiny and run once per call, not per tile.
     """
     for index in range(len(atoms)):
-        _build(atoms[index], addresses[index, None], operand_descriptors(descriptors, num_experts, index), num_experts).launch(
-            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
-        )
+        _build(atoms[index], addresses[index, None],
+               operand_descriptors(descriptors, num_experts, index), num_experts).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
 
 
-def build_routed_descriptors_if(build: Int32, atoms, addresses: cute.Tensor, descriptors: cute.Pointer, num_experts: Int32, stream):
+def build_routed_descriptors_if(build: Int32, atoms, addresses: cute.Tensor,
+                                descriptors: cute.Pointer, num_experts: Int32, stream):
     """``build_routed_descriptors`` when the runtime ``build`` is nonzero: the first launch over a
     set of address tables builds them, every later one reuses them (see
     ``persistent_bf16_fwd.RoutedDescriptors``).

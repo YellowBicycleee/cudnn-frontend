@@ -33,11 +33,9 @@ LOG2E = 1.44269502162933349609375  # 0x3FB8AA3B
 
 def _f32_op(text: str, *operands, loc=None, ip=None) -> Float32:
     constraint = "=f," + ",".join("f" for _ in operands)
-    return Float32(
-        llvm.inline_asm(
-            T.f32(), [Float32(x).ir_value(loc=loc, ip=ip) for x in operands], text, constraint, has_side_effects=False, asm_dialect=0, loc=loc, ip=ip
-        )
-    )
+    return Float32(llvm.inline_asm(
+        T.f32(), [Float32(x).ir_value(loc=loc, ip=ip) for x in operands], text, constraint,
+        has_side_effects=False, asm_dialect=0, loc=loc, ip=ip))
 
 
 @dsl_user_op
@@ -100,18 +98,23 @@ def tanh_approx(a: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def select_ftz(compare: str, a: Float32, b: Float32, if_true: Float32, if_false: Float32, *, loc=None, ip=None) -> Float32:
+def select_ftz(compare: str, a: Float32, b: Float32, if_true: Float32, if_false: Float32,
+               *, loc=None, ip=None) -> Float32:
     """``setp.<compare>.ftz.f32 p, a, b; selp.f32 d, if_true, if_false, p``."""
-    return _f32_op("{\n.reg .pred p;\nsetp." + compare + ".ftz.f32 p, $1, $2;\nselp.f32 $0, $3, $4, p;\n}", a, b, if_true, if_false, loc=loc, ip=ip)
+    return _f32_op(
+        "{\n.reg .pred p;\nsetp." + compare + ".ftz.f32 p, $1, $2;\nselp.f32 $0, $3, $4, p;\n}",
+        a, b, if_true, if_false, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def inverse_router_weight(weight: Float32, *, loc=None, ip=None) -> Float32:
     """``w > 0.0f ? 1.0f / w : 0.0f`` (``setp.gt.ftz`` + ``rcp.approx.ftz``)."""
-    return select_ftz("gt", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc, ip=ip)
+    return select_ftz("gt", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc,
+                      ip=ip)
 
 
-def swiglu_bwd_pair(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, clamped: bool):
+def swiglu_bwd_pair(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32,
+               clamped: bool):
     """One element of the SwiGLU backward, clamped or not (``clamped`` is compile time):
     ``(d_gate, d_up, hidden)`` in FP32.
 
@@ -199,7 +202,8 @@ def glu_forward(gate: Float32, up: Float32, situ: bool, beta1=None, beta2=None) 
     return swiglu(gate, up)
 
 
-def glu_backward(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, clamped: bool, situ: bool = False, beta1=None, beta2=None):
+def glu_backward(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, clamped: bool,
+                 situ: bool = False, beta1=None, beta2=None):
     """The MLP activation's backward for one element: ``(d_gate, d_up, hidden)``, SiTU-GLU's when
     ``situ`` (compile-time) and SwiGLU's (``swiglu_bwd_pair``) otherwise."""
     if situ:
@@ -207,14 +211,19 @@ def glu_backward(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, 
     return swiglu_bwd_pair(gate, up, d_hidden, limit, clamped)
 
 
-def router_partial(
-    partial: Float32, inverse_weight: Float32, d_hidden_low: Float32, d_hidden_high: Float32, hidden_low: Float32, hidden_high: Float32
-) -> Float32:
+def router_partial(partial: Float32, inverse_weight: Float32, d_hidden_low: Float32,
+                   d_hidden_high: Float32, hidden_low: Float32, hidden_high: Float32) -> Float32:
     """``partial += dh.x * inv * h.x + dh.y * inv * h.y`` with the reference's contraction:
     ``add(partial, fma(inv * dh.x, h.x, (inv * dh.y) * h.y))``."""
     high = mul_ftz(mul_ftz(inverse_weight, d_hidden_high), hidden_high)
     return add_ftz(partial, fma_ftz(mul_ftz(inverse_weight, d_hidden_low), hidden_low, high))
 
+
+def router_partial_unscaled(partial: Float32, d_hidden_low: Float32, d_hidden_high: Float32, hidden_low: Float32,
+                            hidden_high: Float32) -> Float32:
+    """``partial += dh.x * h.x + dh.y * h.y`` (``dh`` the unscaled dH: the router weight is applied after the
+    dgrad GEMM, in the SwiGLU backward): ``add(partial, fma(dh.x, h.x, dh.y * h.y))``."""
+    return add_ftz(partial, fma_ftz(d_hidden_low, hidden_low, mul_ftz(d_hidden_high, hidden_high)))
 
 __all__ = [
     "add_ftz",
@@ -230,6 +239,7 @@ __all__ = [
     "neg_ftz",
     "rcp_ftz",
     "router_partial",
+    "router_partial_unscaled",
     "select_ftz",
     "situ_bwd",
     "situ_fwd",

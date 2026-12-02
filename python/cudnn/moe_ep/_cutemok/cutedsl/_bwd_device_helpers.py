@@ -25,7 +25,8 @@ def _mbar_spin_wait(mbar_smem, phase: Int32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
         [mbar_smem.toint(loc=loc, ip=ip).ir_value(), phase.ir_value()],
-        "{\n.reg .pred P1;\nLAB_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [$0], $1;\n" "@P1 bra.uni DONE;\nbra.uni LAB_WAIT;\nDONE:\n}",
+        "{\n.reg .pred P1;\nLAB_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [$0], $1;\n"
+        "@P1 bra.uni DONE;\nbra.uni LAB_WAIT;\nDONE:\n}",
         "r,r",
         has_side_effects=True,
         asm_dialect=0,
@@ -182,11 +183,28 @@ def _nanosleep_compat(sleep_time: int, *, loc=None, ip=None) -> None:
 def _counter_wait_gpu(counter: cute.Tensor, index: Int32, required: Int32) -> None:
     # Relaxed poll with nanosleep(16), then fence.acquire.gpu.
     # A bare acquire spin from many waiting CTAs saturates L2 and slows every SM.
-    observed = cute.arch.load(counter.iterator + index, Int32, sem="relaxed", scope="gpu")
+    observed = cute.arch.load(
+        counter.iterator + index, Int32, sem="relaxed", scope="gpu"
+    )
     while observed < required:
         _nanosleep_compat(16)
-        observed = cute.arch.load(counter.iterator + index, Int32, sem="relaxed", scope="gpu")
+        observed = cute.arch.load(
+            counter.iterator + index, Int32, sem="relaxed", scope="gpu"
+        )
     _fence_acquire_gpu()
+
+
+@cute.jit
+def _counter_poll_gpu(counter: cute.Tensor, index: Int32, required: Int32) -> None:
+    """_counter_wait_gpu without the closing fence: the caller fences once after polling several counters."""
+    observed = cute.arch.load(
+        counter.iterator + index, Int32, sem="relaxed", scope="gpu"
+    )
+    while observed < required:
+        _nanosleep_compat(16)
+        observed = cute.arch.load(
+            counter.iterator + index, Int32, sem="relaxed", scope="gpu"
+        )
 
 
 @cute.jit
@@ -269,7 +287,9 @@ def _issue_swiglu_tma_store(
 
 
 @cute.jit
-def _swizzled_tile_i32(row_blocks: Int32, column_blocks: Int32, task: Int32) -> tuple[Int32, Int32]:
+def _swizzled_tile_i32(
+    row_blocks: Int32, column_blocks: Int32, task: Int32
+) -> tuple[Int32, Int32]:
     """Supergroup-8 serpentine task map."""
 
     supergroup = Int32(MLP_SUPERGROUP_SIZE)

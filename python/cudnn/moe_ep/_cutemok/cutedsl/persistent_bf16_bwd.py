@@ -81,7 +81,7 @@ ROUTED_DTYPE = "bfloat16"
 # Executor cache identity: compiled code only; geometry, strides, schedule
 # contents and clamp values are per-call runtime arguments.
 _CODEGEN_EPOCH = (
-    "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek-onegeometry-commtileshape-commwarpslot-commoneloop"
+    "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek-onegeometry-commtileshape-commwarpslot-commoneloop-deadprune-v1"
 )
 
 _EXECUTOR_CACHE: dict[tuple[int, int, "PersistentBf16BwdPlan"], object] = {}
