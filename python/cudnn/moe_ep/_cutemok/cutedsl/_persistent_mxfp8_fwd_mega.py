@@ -69,6 +69,7 @@ The ``shared_fc1_only`` variant launches the shared Gate, Up and SwiGLU tasks al
 shared Down and no routed minibatch in the grid -- for ``persistent_mxfp8_fwd.shared_fc1_mxfp8``; the task code is
 the same.
 """
+
 import enum
 import inspect
 
@@ -159,7 +160,6 @@ from .mxfp8_contract import (
 from .persistent_bf16_fwd_contract import EXPERT_TABLE_CAP, TaskDecode
 from .persistent_mxfp8_fwd import dynamic_layout_tensor
 
-
 # Shared memory: the GEMM region -- the six-stage A/B ring, the scale ring and D, 230400 B
 # (mxgemm.MXFP8_ARENA_BYTES); the communication CTAs use it as their arena.
 QUANT_FP8_TILE_BYTES = QUANT_TILE * QUANT_TILE
@@ -187,45 +187,70 @@ assert (MLP_TILE_ROWS // CLUSTER_SIZE) % STREAM_ROWS == 0  # a 128-row block is 
 assert TAIL_WIDTH == 128 and STREAM_COLUMNS == 2 * TAIL_WIDTH and TAIL_WIDTH % QUANT_TILE == 0
 
 
-
-
 @dsl_user_op
 def _store_global_v4(address: Int64, words: list, *, loc=None, ip=None) -> None:
     """``st.global.v4.b32``: 16 B, a lane's e4m3 bytes of one row (the normal pass)."""
-    llvm.inline_asm(None, [Int64(address).ir_value(loc=loc, ip=ip)]
-                    + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
-                    "st.global.v4.b32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r,~{memory}", has_side_effects=True,
-                    asm_dialect=0, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def _store_global_u8(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
     """``st.global.u8``: one scale byte."""
-    llvm.inline_asm(None, [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
-                    "st.global.u8 [$0], $1;", "l,r,~{memory}", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.global.u8 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
-def _e4m3x4_f32x2(a: Float32, b: Float32, c: Float32, d: Float32, reciprocal: Float32, *, loc=None,
-                  ip=None) -> Uint32:
+def _e4m3x4_f32x2(a: Float32, b: Float32, c: Float32, d: Float32, reciprocal: Float32, *, loc=None, ip=None) -> Uint32:
     """``a`` .. ``d`` times ``reciprocal`` by two ``mul.rn.f32x2`` (no flush-to-zero, each lane rounded as
     ``mul.rn.f32``), ``cvt.rn.satfinite.e4m3x2.f32`` per pair, the four bytes packed ``a`` lowest."""
-    return Uint32(llvm.inline_asm(
-        cutlass.cutlass_dsl.T.i32(), [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d, reciprocal)],
-        "{ .reg .b64 x, y, s, u, v; .reg .b32 u0, u1, v0, v1; .reg .b16 p, q; "
-        "mov.b64 x, {$1, $2}; mov.b64 y, {$3, $4}; mov.b64 s, {$5, $5}; "
-        "mul.rn.f32x2 u, x, s; mul.rn.f32x2 v, y, s; mov.b64 {u0, u1}, u; mov.b64 {v0, v1}, v; "
-        "cvt.rn.satfinite.e4m3x2.f32 p, u1, u0; cvt.rn.satfinite.e4m3x2.f32 q, v1, v0; mov.b32 $0, {p, q}; }",
-        "=r,f,f,f,f,f", has_side_effects=False, asm_dialect=0, loc=loc, ip=ip))
+    return Uint32(
+        llvm.inline_asm(
+            cutlass.cutlass_dsl.T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d, reciprocal)],
+            "{ .reg .b64 x, y, s, u, v; .reg .b32 u0, u1, v0, v1; .reg .b16 p, q; "
+            "mov.b64 x, {$1, $2}; mov.b64 y, {$3, $4}; mov.b64 s, {$5, $5}; "
+            "mul.rn.f32x2 u, x, s; mul.rn.f32x2 v, y, s; mov.b64 {u0, u1}, u; mov.b64 {v0, v1}, v; "
+            "cvt.rn.satfinite.e4m3x2.f32 p, u1, u0; cvt.rn.satfinite.e4m3x2.f32 q, v1, v0; mov.b32 $0, {p, q}; }",
+            "=r,f,f,f,f,f",
+            has_side_effects=False,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _store_global_v8(address: Int64, words: list, *, loc=None, ip=None) -> None:
     """``st.global.v8.b32``: 32 B, one column's 32 e4m3 bytes of the transposed layout (a whole sector)."""
-    llvm.inline_asm(None, [Int64(address).ir_value(loc=loc, ip=ip)]
-                    + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
-                    "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};", "l,r,r,r,r,r,r,r,r,~{memory}",
-                    has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
+        "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
@@ -239,16 +264,29 @@ def _encode_words(words: list, amax: Float32):
     for k in cutlass.range_constexpr(len(words) // 2):
         w0 = words[2 * k]
         w1 = words[2 * k + 1]
-        out.append(_e4m3x4_f32x2((w0 << Uint32(16)).bitcast(Float32), (w0 & Uint32(0xFFFF0000)).bitcast(Float32),
-                                 (w1 << Uint32(16)).bitcast(Float32), (w1 & Uint32(0xFFFF0000)).bitcast(Float32),
-                                 reciprocal))
+        out.append(
+            _e4m3x4_f32x2(
+                (w0 << Uint32(16)).bitcast(Float32),
+                (w0 & Uint32(0xFFFF0000)).bitcast(Float32),
+                (w1 << Uint32(16)).bitcast(Float32),
+                (w1 & Uint32(0xFFFF0000)).bitcast(Float32),
+                reciprocal,
+            )
+        )
     return scale_byte, out
 
 
 @cute.jit
-def _quantize_transposed_warp(source: cute.Pointer, tid: Int32, row_stride_bytes: cutlass.Constexpr[int],
-                              out_t_base: Int64, column0: Int32, out_t_stride: Int64, scale_t_base: Int64,
-                              unit: Int32) -> None:
+def _quantize_transposed_warp(
+    source: cute.Pointer,
+    tid: Int32,
+    row_stride_bytes: cutlass.Constexpr[int],
+    out_t_base: Int64,
+    column0: Int32,
+    out_t_stride: Int64,
+    scale_t_base: Int64,
+    unit: Int32,
+) -> None:
     """The transposed pass of a 32-row x 128-column BF16 subtile in shared memory by one warp, one half (``tid``
     0-31: columns 0-63, 32-63: columns 64-127) per call: ``ldmatrix.trans`` gathers each lane two columns' 32 rows,
     the column is one scale block, and the 32 e4m3 bytes go to global memory by one 32 B store at ``out_t_base +
@@ -265,8 +303,7 @@ def _quantize_transposed_warp(source: cute.Pointer, tid: Int32, row_stride_bytes
     lane = tid & Int32(31)
     q = lane & Int32(3)
     column_a = half * Int32(64) + (q << Int32(4)) + (lane >> Int32(2))
-    address = (source.toint() + (lane >> Int32(3)) * Int32(row_stride_bytes) + half * Int32(128)
-               + (lane & Int32(7)) * Int32(16))
+    address = source.toint() + (lane >> Int32(3)) * Int32(row_stride_bytes) + half * Int32(128) + (lane & Int32(7)) * Int32(16)
     registers = []
     for x in cutlass.range_constexpr(BLOCK_ELEMENTS // 4):
         registers.extend(_ldmatrix_x4_trans(address + Int32(4 * x * row_stride_bytes)))
@@ -284,11 +321,9 @@ def _quantize_transposed_warp(source: cute.Pointer, tid: Int32, row_stride_bytes
         scale = cute.arch.fmax(amax * Float32(E4M3_MAX_RECIPROCAL), Float32(SCALE_FLOOR))
         scale_byte = cvt_e8m0_scale_byte(scale)
         reciprocal = ((Int32(RECIPROCAL_BIAS) - scale_byte) << Int32(23)).bitcast(Float32)
-        w = [_e4m3x4_f32x2(values[4 * k], values[4 * k + 1], values[4 * k + 2], values[4 * k + 3], reciprocal)
-             for k in range(BLOCK_ELEMENTS // 4)]
+        w = [_e4m3x4_f32x2(values[4 * k], values[4 * k + 1], values[4 * k + 2], values[4 * k + 3], reciprocal) for k in range(BLOCK_ELEMENTS // 4)]
         column = column_a + Int32(8 * h)
-        _store_global_u8(scale_t_base + Int64(unit + (column & Int32(31)) * Int32(16)
-                                              + (column >> Int32(5)) * Int32(4)), scale_byte)
+        _store_global_u8(scale_t_base + Int64(unit + (column & Int32(31)) * Int32(16) + (column >> Int32(5)) * Int32(4)), scale_byte)
         _store_global_v8(out_t_base + Int64(column0 + column) * out_t_stride, w)
 
 
@@ -302,9 +337,18 @@ def _normal_row_store_offset(row: Int32, hb: Int32, column0: Int32, row_units: U
 
 
 @cute.jit
-def _quantize_normal_warp(source: cute.Pointer, lane: Int32, row_stride_bytes: cutlass.Constexpr[int],
-                          out_row0: Int64, out_row_stride: Int64, scale0: Int64, unit: Int32, column0: Int32,
-                          row_units: Uint32, lane_terms_in_32bit: cutlass.Constexpr[bool]) -> None:
+def _quantize_normal_warp(
+    source: cute.Pointer,
+    lane: Int32,
+    row_stride_bytes: cutlass.Constexpr[int],
+    out_row0: Int64,
+    out_row_stride: Int64,
+    scale0: Int64,
+    unit: Int32,
+    column0: Int32,
+    row_units: Uint32,
+    lane_terms_in_32bit: cutlass.Constexpr[bool],
+) -> None:
     """The normal pass of a 32-row x 128-column BF16 subtile in shared memory by one warp, half blocks per lane.
     Lane ``l`` takes half block ``hb = l % 8`` (columns ``16 hb`` .. ``16 hb + 15``, block ``hb / 2``) of rows
     ``l / 8 + 4 i`` (i = 0..7).  Its two 16 B chunks are loaded in the order ``(t ^ s)`` with ``s = bit 2 of l``: in
@@ -327,17 +371,14 @@ def _quantize_normal_warp(source: cute.Pointer, lane: Int32, row_stride_bytes: c
     sel = Uint32(0) - Uint32(swap)
     items = 8
     rows = [(lane >> Int32(3)) + Int32(4 * i) for i in range(items)]
-    first = [_load_shared_v4(source.toint() + rows[i] * Int32(row_stride_bytes) + ((hb << Int32(1)) + swap) * Int32(16))
-             for i in range(items)]
-    second = [_load_shared_v4(source.toint() + rows[i] * Int32(row_stride_bytes)
-                              + ((hb << Int32(1)) + (swap ^ Int32(1))) * Int32(16)) for i in range(items)]
+    first = [_load_shared_v4(source.toint() + rows[i] * Int32(row_stride_bytes) + ((hb << Int32(1)) + swap) * Int32(16)) for i in range(items)]
+    second = [_load_shared_v4(source.toint() + rows[i] * Int32(row_stride_bytes) + ((hb << Int32(1)) + (swap ^ Int32(1))) * Int32(16)) for i in range(items)]
     amaxes = []
     for i in cutlass.range_constexpr(items):
         a = first[i]
         b = second[i]
         m = _abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(a[0], a[1]), a[2]), a[3])
-        m = _abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(
-            _abs_max_xorsign_bf16x2(m, b[0]), b[1]), b[2]), b[3])
+        m = _abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(_abs_max_xorsign_bf16x2(m, b[0]), b[1]), b[2]), b[3])
         amaxes.append(m)
     partners = [_shuffle_xor(value, 1) for value in amaxes]
     for i in cutlass.range_constexpr(items):
@@ -350,8 +391,7 @@ def _quantize_normal_warp(source: cute.Pointer, lane: Int32, row_stride_bytes: c
             _store_global_v4(out_row0 + Int64(rows[i]) * out_row_stride + Int64(hb * Int32(16)), out_words)
         if (hb & Int32(1)) == Int32(0):
             scale_row = (unit << Int32(5)) + rows[i]
-            _store_global_u8(scale0 + Int64((scale_row & Int32(31)) * Int32(16) + (scale_row >> Int32(5)) * Int32(4)
-                                            + block), scale_byte)
+            _store_global_u8(scale0 + Int64((scale_row & Int32(31)) * Int32(16) + (scale_row >> Int32(5)) * Int32(4) + block), scale_byte)
 
 
 @cute.jit
@@ -363,8 +403,7 @@ def _fc1_half_offset(column: Int32, cta_rank: Int32) -> Int32:
 
 
 @cute.jit
-def _stream_task(index: Int32, last_macro: Int32, last_tiles: Int32, full_tiles: Int32,
-                 reciprocal_2f: Int32) -> tuple[Int32, Int32, Int32]:
+def _stream_task(index: Int32, last_macro: Int32, last_tiles: Int32, full_tiles: Int32, reciprocal_2f: Int32) -> tuple[Int32, Int32, Int32]:
     """Stream task ``index`` -> (queue, macrobatch, 32-row tile).  Tasks ``0 .. last_tiles - 1`` are the last
     macrobatch's dispatch pulls (tile = index).  Then one segment per macrobatch ``m`` from the last down to 0
     holds ``m``'s combine pushes interleaved with macrobatch ``m - 1``'s dispatch pulls: entry ``j`` of the segment
@@ -497,8 +536,7 @@ class _MxE4m3Context(enum.IntEnum):
 
 # The positions the shared forward code indexes (scale loads, the plain x_routed_t and the x scales) are the same
 # in both context variants; only the context's own entries differ.
-assert all(_Mx[name] == _MxE4m3Context[name]
-           for name in ("SFA_X", "SFA_HIDDEN", "SFB_GATE", "SFB_UP", "SFB_DOWN", "X_T_ROWS", "X_SC", "X_SC_T"))
+assert all(_Mx[name] == _MxE4m3Context[name] for name in ("SFA_X", "SFA_HIDDEN", "SFB_GATE", "SFB_UP", "SFB_DOWN", "X_T_ROWS", "X_SC", "X_SC_T"))
 
 
 @cute.struct
@@ -541,9 +579,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
     # lane's terms are widened on their own, keeping 64-bit lane offsets live across the stream loop.
     stream_lane_terms_in_32bit = True
 
-    def __init__(self, is_clamped: bool, task_decode: TaskDecode, split_weights: bool = False,
-                 is_situ: bool = False, has_shared: bool = True, shared_fc1_only: bool = False,
-                 has_tail: bool = False):
+    def __init__(
+        self,
+        is_clamped: bool,
+        task_decode: TaskDecode,
+        split_weights: bool = False,
+        is_situ: bool = False,
+        has_shared: bool = True,
+        shared_fc1_only: bool = False,
+        has_tail: bool = False,
+    ):
         super().__init__(is_clamped)
         # False for a routed-only layer, whose shared tensors are placeholders the kernel builds
         # atoms over and never touches -- there are no shared tasks.
@@ -582,19 +627,34 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         self.has_tail = bool(has_tail)
 
     @cute.jit
-    def _stream_pull(self, buffer: cute.Pointer, mbarrier: cute.Pointer, lane: Int32, column_tile: Int32,
-                     peer_rank: Int32, source_row: Int32, hidden_size: Int32, peer_buffer: Int64) -> None:
+    def _stream_pull(
+        self,
+        buffer: cute.Pointer,
+        mbarrier: cute.Pointer,
+        lane: Int32,
+        column_tile: Int32,
+        peer_rank: Int32,
+        source_row: Int32,
+        hidden_size: Int32,
+        peer_buffer: Int64,
+    ) -> None:
         """One row of a pull block (``_comm_stream.pull_row`` with this kernel's ``has_tail``): row ``source_row`` of
         the peer's buffer at ``peer_buffer``, or zeros for a padding row.  The backward's stream pulls dY and the
         replayed x through this as well."""
-        _comm_stream.pull_row(buffer, mbarrier, lane, column_tile, peer_rank, source_row, hidden_size, peer_buffer,
-                              self.has_tail)
-
+        _comm_stream.pull_row(buffer, mbarrier, lane, column_tile, peer_rank, source_row, hidden_size, peer_buffer, self.has_tail)
 
     @cute.jit
-    def _stream_quantize(self, buffer: cute.Pointer, lane: Int32, row_unit: Int32, column_tile: Int32,
-                         hidden_size: Int32, macrobatch_size: Int32, bases: list,
-                         tail: cutlass.Constexpr[bool] = False) -> None:
+    def _stream_quantize(
+        self,
+        buffer: cute.Pointer,
+        lane: Int32,
+        row_unit: Int32,
+        column_tile: Int32,
+        hidden_size: Int32,
+        macrobatch_size: Int32,
+        bases: list,
+        tail: cutlass.Constexpr[bool] = False,
+    ) -> None:
         """Quantize the STREAM_ROWS x STREAM_COLUMNS BF16 block in ``buffer`` (rows STREAM_COLUMNS x 2 B apart), 32-row
         tile ``row_unit`` of the macrobatch and column block ``column_tile``, by this warp alone: per 128-column
         subtile the transposed pass (two halves) and the normal pass, each storing its e4m3 bytes and scale bytes
@@ -617,8 +677,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         for subtile in cutlass.range(subtiles, unroll=1):
             column_block = column_tile * Int32(STREAM_COLUMNS // QUANT_TILE) + subtile
             source = buffer + subtile * Int32(QUANT_TILE * 2)
-            scale_t_base = (x_sc_t_base + (Int64(column_block) * Int64(scale_rows_t) + Int64(row_tile))
-                            * Int64(QUANT_SF_TILE_BYTES))
+            scale_t_base = x_sc_t_base + (Int64(column_block) * Int64(scale_rows_t) + Int64(row_tile)) * Int64(QUANT_SF_TILE_BYTES)
             if cutlass.const_expr(self.stream_lane_terms_in_32bit):
                 out_t_base = x_t_base + Int64(row_unit * Int32(STREAM_ROWS))
                 column0 = column_block * Int32(QUANT_TILE)
@@ -626,27 +685,23 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 out_row0 = x_routed_base + Int64(row_unit * Int32(STREAM_ROWS)) * Int64(hidden_size)
                 row_units = Uint32(hidden_size >> Int32(4))
             else:  # the block's terms in the 64-bit bases; the constant zeros leave the lane's terms on their own
-                out_t_base = (x_t_base + Int64(column_block * Int32(QUANT_TILE)) * Int64(macrobatch_size)
-                              + Int64(row_unit * Int32(STREAM_ROWS)))
+                out_t_base = x_t_base + Int64(column_block * Int32(QUANT_TILE)) * Int64(macrobatch_size) + Int64(row_unit * Int32(STREAM_ROWS))
                 scale_t_base = scale_t_base + Int64(unit)
                 column0 = Int32(0)
                 unit_t = Int32(0)
-                out_row0 = (x_routed_base + Int64(row_unit * Int32(STREAM_ROWS)) * Int64(hidden_size)
-                            + Int64(column_block * Int32(QUANT_TILE)))
+                out_row0 = x_routed_base + Int64(row_unit * Int32(STREAM_ROWS)) * Int64(hidden_size) + Int64(column_block * Int32(QUANT_TILE))
                 row_units = Uint32(0)
-            scale0 = (x_sc_base + (Int64(row_tile) * Int64(scale_columns) + Int64(column_block))
-                      * Int64(QUANT_SF_TILE_BYTES))
+            scale0 = x_sc_base + (Int64(row_tile) * Int64(scale_columns) + Int64(column_block)) * Int64(QUANT_SF_TILE_BYTES)
             for h in cutlass.range_constexpr(2):
-                _quantize_transposed_warp(source, Int32(32 * h) + lane, STREAM_COLUMNS * 2, out_t_base, column0,
-                                          Int64(macrobatch_size), scale_t_base, unit_t)
-            _quantize_normal_warp(source, lane, STREAM_COLUMNS * 2, out_row0, Int64(hidden_size), scale0, unit, column0,
-                                  row_units, self.stream_lane_terms_in_32bit)
+                _quantize_transposed_warp(source, Int32(32 * h) + lane, STREAM_COLUMNS * 2, out_t_base, column0, Int64(macrobatch_size), scale_t_base, unit_t)
+            _quantize_normal_warp(
+                source, lane, STREAM_COLUMNS * 2, out_row0, Int64(hidden_size), scale0, unit, column0, row_units, self.stream_lane_terms_in_32bit
+            )
 
     @cute.jit
     def _stream_decode(self, operands: list, task: Int32) -> tuple[Int32, Int32, Int32]:
         """``_run_stream``'s decode hook: stream task -> (queue, macrobatch, 32-row tile), ``_stream_task``."""
-        return _stream_task(task, operands[_Fs.LAST_MACRO], operands[_Fs.LAST_TILES], operands[_Fs.FULL_TILES],
-                            operands[_Fs.RECIPROCAL_2F])
+        return _stream_task(task, operands[_Fs.LAST_MACRO], operands[_Fs.LAST_TILES], operands[_Fs.FULL_TILES], operands[_Fs.RECIPROCAL_2F])
 
     @cute.jit
     def _stream_schedule_row(self, operands: list, macro: Int32, row: Int32) -> Int32:
@@ -654,8 +709,9 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return macro * Int32(operands[_Fs.MACROBATCH_SIZE]) + row
 
     @cute.jit
-    def _stream_issue(self, operands: list, queue: Int32, row: Int32, column_tile: Int32, buffer: cute.Pointer,
-                      mbarrier: cute.Pointer, lane: Int32, peer: Int32, route: Int32) -> None:
+    def _stream_issue(
+        self, operands: list, queue: Int32, row: Int32, column_tile: Int32, buffer: cute.Pointer, mbarrier: cute.Pointer, lane: Int32, peer: Int32, route: Int32
+    ) -> None:
         """``_run_stream``'s issue hook: a block into ``buffer`` on ``mbarrier`` with the lane's schedule entries
         (``peer``, ``route`` of the block's row ``lane``) already read: a pull of the peer's x row
         ``route / topk`` (``_stream_pull``), or a push's read of the local ``y_routed`` row ``row + lane`` by one
@@ -668,12 +724,11 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 peer_buffer = Int64(x_peer_table[peer])
             # A padding lane's route is -1, outside _divide_u32's domain; its quotient is unused (_stream_pull
             # zero-fills on peer < 0).
-            self._stream_pull(buffer, mbarrier, lane, column_tile, peer,
-                              _divide_u32(route, operands[_Fs.TOPK], operands[_Fs.RECIPROCAL_TOPK]), hidden_size,
-                              peer_buffer)
+            self._stream_pull(
+                buffer, mbarrier, lane, column_tile, peer, _divide_u32(route, operands[_Fs.TOPK], operands[_Fs.RECIPROCAL_TOPK]), hidden_size, peer_buffer
+            )
         else:
-            _comm_stream.load_local_row(buffer, mbarrier, lane, operands[_Fs.Y_ROUTED].iterator.toint(), row,
-                                        column_tile, peer, hidden_size, self.has_tail)
+            _comm_stream.load_local_row(buffer, mbarrier, lane, operands[_Fs.Y_ROUTED].iterator.toint(), row, column_tile, peer, hidden_size, self.has_tail)
 
     @cute.jit
     def _stream_ready_lane0(self, operands: list, queue: Int32, macro: Int32, row: Int32) -> Int32:
@@ -698,19 +753,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                     previous = macro + Int32(1)
                     previous_rows = cutlass.min(Int32(macrobatch_size), num_tokens - previous * Int32(macrobatch_size))
                     if row_start < previous_rows:
-                        target = _divide_u32(previous * Int32(macrobatch_size) + row_start, minibatch_size,
-                                             minibatch_reciprocal)
+                        target = _divide_u32(previous * Int32(macrobatch_size) + row_start, minibatch_size, minibatch_reciprocal)
             else:
                 target = _divide_u32(macro * Int32(macrobatch_size) + row_start, minibatch_size, minibatch_reciprocal)
             if target >= Int32(0):
                 rows = cutlass.min(Int32(minibatch_size), num_tokens - target * minibatch_size)
                 if cutlass.const_expr(self.has_tail):
                     # A 128-wide H tail is one more Down tile: the push must wait for it too.
-                    required = (_ceil_div_i32(rows, Int32(MLP_TILE_ROWS))
-                                * _ceil_div_i32(hidden_size, Int32(MLP_TILE_COLUMNS)) * Int32(CLUSTER_SIZE))
+                    required = _ceil_div_i32(rows, Int32(MLP_TILE_ROWS)) * _ceil_div_i32(hidden_size, Int32(MLP_TILE_COLUMNS)) * Int32(CLUSTER_SIZE)
                 else:
-                    required = (_ceil_div_i32(rows, Int32(MLP_TILE_ROWS)) * Int32(hidden_size // MLP_TILE_COLUMNS)
-                                * Int32(CLUSTER_SIZE))
+                    required = _ceil_div_i32(rows, Int32(MLP_TILE_ROWS)) * Int32(hidden_size // MLP_TILE_COLUMNS) * Int32(CLUSTER_SIZE)
                 if cute.arch.load(y_routed_ready.iterator + target, Int32, sem="acquire", scope="gpu") < required:
                     ready = Int32(0)
         return ready
@@ -723,14 +775,15 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         of macrobatch 0."""
         address = Int64(0)
         if queue == Int32(STREAM_PULL):
-            address = (operands[_Fs.X_ROUTED_READY].iterator
-                       + _divide_u32(self._stream_schedule_row(operands, macro, row), operands[_Fs.MINIBATCH_SIZE],
-                                     operands[_Fs.RECIPROCAL_MINI])).toint()
+            address = (
+                operands[_Fs.X_ROUTED_READY].iterator
+                + _divide_u32(self._stream_schedule_row(operands, macro, row), operands[_Fs.MINIBATCH_SIZE], operands[_Fs.RECIPROCAL_MINI])
+            ).toint()
         else:
             if macro > Int32(0):
-                address = (operands[_Fs.Y_ROUTED_DONE].iterator
-                           + self._stream_schedule_row(operands, macro, row)
-                           // Int32(MLP_TILE_ROWS // CLUSTER_SIZE)).toint()
+                address = (
+                    operands[_Fs.Y_ROUTED_DONE].iterator + self._stream_schedule_row(operands, macro, row) // Int32(MLP_TILE_ROWS // CLUSTER_SIZE)
+                ).toint()
         return address
 
     @cute.jit
@@ -740,9 +793,18 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         pass
 
     @cute.jit
-    def _stream_process(self, operands: list, queue: Int32, macro: Int32, row: Int32, column: Int32,
-                        buffer: cute.Pointer, lane: Int32, schedule_peer_rank: cute.Tensor,
-                        schedule_peer_token_idx: cute.Tensor) -> None:
+    def _stream_process(
+        self,
+        operands: list,
+        queue: Int32,
+        macro: Int32,
+        row: Int32,
+        column: Int32,
+        buffer: cute.Pointer,
+        lane: Int32,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+    ) -> None:
         """``_run_stream``'s process hook, the block's bytes landed in ``buffer``: a pull block is quantized by the
         warp (``_stream_quantize``, direct global stores); a push block's rows go to the peers' combine buffers by
         one bulk store per valid lane, the buffer free after ``wait_group read``."""
@@ -753,26 +815,49 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 # One branch per block, the same for the whole warp: the last column block of a hidden with a
                 # 128-wide tail quantizes its TAIL_WIDTH columns, every full block all STREAM_COLUMNS.
                 if (column + Int32(1)) * Int32(STREAM_COLUMNS) > hidden_size:
-                    self._stream_quantize(buffer, lane, row // Int32(STREAM_ROWS), column, hidden_size,
-                                          macrobatch_size, [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE],
-                                                            operands[_Fs.X_SC_BASE], operands[_Fs.X_SC_T_BASE]],
-                                          tail=True)
+                    self._stream_quantize(
+                        buffer,
+                        lane,
+                        row // Int32(STREAM_ROWS),
+                        column,
+                        hidden_size,
+                        macrobatch_size,
+                        [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE], operands[_Fs.X_SC_BASE], operands[_Fs.X_SC_T_BASE]],
+                        tail=True,
+                    )
                 else:
-                    self._stream_quantize(buffer, lane, row // Int32(STREAM_ROWS), column, hidden_size,
-                                          macrobatch_size, [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE],
-                                                            operands[_Fs.X_SC_BASE], operands[_Fs.X_SC_T_BASE]])
+                    self._stream_quantize(
+                        buffer,
+                        lane,
+                        row // Int32(STREAM_ROWS),
+                        column,
+                        hidden_size,
+                        macrobatch_size,
+                        [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE], operands[_Fs.X_SC_BASE], operands[_Fs.X_SC_T_BASE]],
+                    )
             else:
-                self._stream_quantize(buffer, lane, row // Int32(STREAM_ROWS), column, hidden_size, macrobatch_size,
-                                      [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE], operands[_Fs.X_SC_BASE],
-                                       operands[_Fs.X_SC_T_BASE]])
+                self._stream_quantize(
+                    buffer,
+                    lane,
+                    row // Int32(STREAM_ROWS),
+                    column,
+                    hidden_size,
+                    macrobatch_size,
+                    [operands[_Fs.X_ROUTED_BASE], operands[_Fs.X_T_BASE], operands[_Fs.X_SC_BASE], operands[_Fs.X_SC_T_BASE]],
+                )
         else:
             schedule_row = self._stream_schedule_row(operands, macro, row) + lane
             peer = schedule_peer_rank[schedule_row]
             if peer >= Int32(0):
                 route = schedule_peer_token_idx[schedule_row]
-                _comm_stream.store_row(buffer, lane, Int64(operands[_Fs.COMBINE_PEER_TABLE][peer])
-                                       + Int64(route) * Int64(hidden_size) * Int64(2), column, hidden_size,
-                                       self.has_tail)
+                _comm_stream.store_row(
+                    buffer,
+                    lane,
+                    Int64(operands[_Fs.COMBINE_PEER_TABLE][peer]) + Int64(route) * Int64(hidden_size) * Int64(2),
+                    column,
+                    hidden_size,
+                    self.has_tail,
+                )
             cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(0, read=True)
 
@@ -782,26 +867,26 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
 
     @cute.jit
     def _forward_stream(
-            self,
-            schedule_peer_rank: cute.Tensor,
-            schedule_peer_token_idx: cute.Tensor,
-            x_routed_ready: cute.Tensor,
-            y_routed_ready: cute.Tensor,
-            y_routed_done: cute.Tensor,
-            y_routed: cute.Tensor,
-            arena: cute.Pointer,
-            stream_mbarriers: cute.Pointer,
-            num_tokens: Int32,
-            hidden_size: Int32,
-            topk: Int32,
-            macrobatch_size: Int32,
-            minibatch_size: Int32,
-            comm_cta: Int32,
-            num_comm_sms: Int32,
-            x_peer_table: cute.Tensor,
-            combine_peer_table: cute.Tensor,
-            quant_outputs: list,
-        ) -> None:
+        self,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        x_routed_ready: cute.Tensor,
+        y_routed_ready: cute.Tensor,
+        y_routed_done: cute.Tensor,
+        y_routed: cute.Tensor,
+        arena: cute.Pointer,
+        stream_mbarriers: cute.Pointer,
+        num_tokens: Int32,
+        hidden_size: Int32,
+        topk: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        comm_cta: Int32,
+        num_comm_sms: Int32,
+        x_peer_table: cute.Tensor,
+        combine_peer_table: cute.Tensor,
+        quant_outputs: list,
+    ) -> None:
         """The forward's communication as one dynamic task stream over every macrobatch (``_run_stream`` with
         the forward's hooks): the stream tasks are ``_stream_task``'s (a dispatch pull or a combine push of one
         32-row tile of one macrobatch), the head word is the extra last element of ``x_routed_ready``.  A pull
@@ -812,15 +897,13 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         last_macro = _ceil_div_i32(num_tokens, Int32(macrobatch_size)) - Int32(1)
         # 32-row tiles: num_tokens and the macrobatch are multiples of STREAM_ROWS (the schedule pads every expert to
         # 256 rows, the minibatch is a multiple of 256), so the floor here and the consumers' ceil agree.
-        last_tiles = (cutlass.min(Int32(macrobatch_size), num_tokens - last_macro * Int32(macrobatch_size))
-                      // Int32(STREAM_ROWS))
+        last_tiles = cutlass.min(Int32(macrobatch_size), num_tokens - last_macro * Int32(macrobatch_size)) // Int32(STREAM_ROWS)
         full_tiles = macrobatch_size // Int32(STREAM_ROWS)
         column_blocks = _ceil_div_i32(hidden_size, Int32(STREAM_COLUMNS))
         group_blocks = Int32(STREAM_GROUP_BLOCKS)
         groups = _ceil_div_i32(column_blocks, group_blocks)  # the stream is numbered per group of column blocks
         blocks = Int32(2) * (last_tiles + last_macro * full_tiles) * groups
-        head = cute.make_ptr(Int32, (x_routed_ready.iterator + (x_routed_ready.shape[0] - Int32(1))).toint(),
-                             cute.AddressSpace.gmem, assumed_align=4)
+        head = cute.make_ptr(Int32, (x_routed_ready.iterator + (x_routed_ready.shape[0] - Int32(1))).toint(), cute.AddressSpace.gmem, assumed_align=4)
         # The per-block divisors' reciprocals (one division each, here), no division per block.
         reciprocal_groups = _reciprocal_u32(groups)
         reciprocal_group = _reciprocal_u32(group_blocks)
@@ -850,19 +933,56 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         operands[_Fs.RECIPROCAL_MINI] = reciprocal_mini
         operands[_Fs.RECIPROCAL_TOPK] = reciprocal_topk
         assert all(operand is not None for operand in operands)
-        self._run_stream(operands, schedule_peer_rank, schedule_peer_token_idx, head, arena, stream_mbarriers, blocks,
-                         groups, reciprocal_groups, reciprocal_group, column_blocks, comm_cta, num_comm_sms, Int32(0))
+        self._run_stream(
+            operands,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            head,
+            arena,
+            stream_mbarriers,
+            blocks,
+            groups,
+            reciprocal_groups,
+            reciprocal_group,
+            column_blocks,
+            comm_cta,
+            num_comm_sms,
+            Int32(0),
+        )
 
     @cute.jit
-    def _load_routed_scales(self, kind: Int32, row: Int32, column: Int32, expert: Int32,
-                            cta_rank: Int32, macro: Int32, mini: Int32, num_tokens: Int32,
-                            x_routed_ready: cute.Tensor, hidden_row_block_ready: cute.Tensor, hidden_size: Int32,
-                            intermediate_size: Int32, num_local_tokens: Int32, macrobatch_size: Int32,
-                            minibatch_size: Int32, k_tiles: Int32, tiled_mma: cute.TiledMma,
-                            tiled_mma_sfb: cute.TiledMma, cluster_layout_vmnk: cute.Layout,
-                            cluster_layout_sfb_vmnk: cute.Layout, atoms: list, tensors: list,
-                            sSFA: cute.Tensor, sSFB: cute.Tensor, sf_pipeline, sf_producer_state,
-                            num_experts: Int32, up_row_offset: Int32, descriptors=None):
+    def _load_routed_scales(
+        self,
+        kind: Int32,
+        row: Int32,
+        column: Int32,
+        expert: Int32,
+        cta_rank: Int32,
+        macro: Int32,
+        mini: Int32,
+        num_tokens: Int32,
+        x_routed_ready: cute.Tensor,
+        hidden_row_block_ready: cute.Tensor,
+        hidden_size: Int32,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        k_tiles: Int32,
+        tiled_mma: cute.TiledMma,
+        tiled_mma_sfb: cute.TiledMma,
+        cluster_layout_vmnk: cute.Layout,
+        cluster_layout_sfb_vmnk: cute.Layout,
+        atoms: list,
+        tensors: list,
+        sSFA: cute.Tensor,
+        sSFB: cute.Tensor,
+        sf_pipeline,
+        sf_producer_state,
+        num_experts: Int32,
+        up_row_offset: Int32,
+        descriptors=None,
+    ):
         """The scale-loading warp for one routed tile: the same operand-ready wait as the A/B loads,
         then per K tile the SFA and SFB loads onto the scale ring.  ``up_row_offset`` (0 for separate
         Gate and Up weights) is in rows, as for the payload: the scale's coordinates are the operand's
@@ -874,8 +994,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         else:
             generation = macro * Int32(macrobatch_size // minibatch_size) + mini
             mini_rows = cutlass.min(Int32(minibatch_size), num_tokens - generation * Int32(minibatch_size))
-            required = (_ceil_div_i32(mini_rows, Int32(STREAM_ROWS))
-                        * _ceil_div_i32(hidden_size, Int32(STREAM_COLUMNS)))
+            required = _ceil_div_i32(mini_rows, Int32(STREAM_ROWS)) * _ceil_div_i32(hidden_size, Int32(STREAM_COLUMNS))
             with cute.arch.elect_one():
                 _counter_wait_gpu(x_routed_ready, generation, required)
         cute.arch.sync_warp()
@@ -884,36 +1003,72 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             # scales, both rows [128 c, 128 c + 128) of the 128-column tile c (see _load_gate_up).
             offset = _fc1_half_offset(column, cta_rank)
             if cta_rank == Int32(0):
-                sfb, sfb_desc = self._routed_operand(
-                    tensors[_Mx.SFB_GATE], descriptors, num_experts, 3, expert)
+                sfb, sfb_desc = self._routed_operand(tensors[_Mx.SFB_GATE], descriptors, num_experts, 3, expert)
                 sf_producer_state = self._load_scale_pair(
-                    atoms[_Mx.SFA_X], tensors[_Mx.SFA_X], atoms[_Mx.SFB_GATE],
+                    atoms[_Mx.SFA_X],
+                    tensors[_Mx.SFA_X],
+                    atoms[_Mx.SFB_GATE],
                     mxgemm.offset_scale_rows(sfb, offset),
-                    row, column // Int32(2), cta_rank, k_tiles, tiled_mma, tiled_mma_sfb, cluster_layout_vmnk,
-                    cluster_layout_sfb_vmnk, sSFA, sSFB, sf_pipeline, sf_producer_state,
-                    sfb_desc_ptr=sfb_desc)
+                    row,
+                    column // Int32(2),
+                    cta_rank,
+                    k_tiles,
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    cluster_layout_vmnk,
+                    cluster_layout_sfb_vmnk,
+                    sSFA,
+                    sSFB,
+                    sf_pipeline,
+                    sf_producer_state,
+                    sfb_desc_ptr=sfb_desc,
+                )
             else:
-                sfb, sfb_desc = self._routed_operand(
-                    tensors[_Mx.SFB_UP], descriptors, num_experts, 4, expert)
+                sfb, sfb_desc = self._routed_operand(tensors[_Mx.SFB_UP], descriptors, num_experts, 4, expert)
                 sf_producer_state = self._load_scale_pair(
-                    atoms[_Mx.SFA_X], tensors[_Mx.SFA_X], atoms[_Mx.SFB_UP],
+                    atoms[_Mx.SFA_X],
+                    tensors[_Mx.SFA_X],
+                    atoms[_Mx.SFB_UP],
                     mxgemm.offset_scale_rows(sfb, offset + up_row_offset),
-                    row, column // Int32(2), cta_rank, k_tiles, tiled_mma, tiled_mma_sfb, cluster_layout_vmnk,
-                    cluster_layout_sfb_vmnk, sSFA, sSFB, sf_pipeline, sf_producer_state,
-                    sfb_desc_ptr=sfb_desc)
+                    row,
+                    column // Int32(2),
+                    cta_rank,
+                    k_tiles,
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    cluster_layout_vmnk,
+                    cluster_layout_sfb_vmnk,
+                    sSFA,
+                    sSFB,
+                    sf_pipeline,
+                    sf_producer_state,
+                    sfb_desc_ptr=sfb_desc,
+                )
         else:
-            sfb, sfb_desc = self._routed_operand(
-                tensors[_Mx.SFB_DOWN], descriptors, num_experts, 5, expert)
+            sfb, sfb_desc = self._routed_operand(tensors[_Mx.SFB_DOWN], descriptors, num_experts, 5, expert)
             sf_producer_state = self._load_scale_pair(
-                atoms[_Mx.SFA_HIDDEN], tensors[_Mx.SFA_HIDDEN], atoms[_Mx.SFB_DOWN], sfb,
-                row, column, cta_rank, k_tiles, tiled_mma, tiled_mma_sfb, cluster_layout_vmnk,
-                cluster_layout_sfb_vmnk, sSFA, sSFB, sf_pipeline, sf_producer_state,
-                sfb_desc_ptr=sfb_desc)
+                atoms[_Mx.SFA_HIDDEN],
+                tensors[_Mx.SFA_HIDDEN],
+                atoms[_Mx.SFB_DOWN],
+                sfb,
+                row,
+                column,
+                cta_rank,
+                k_tiles,
+                tiled_mma,
+                tiled_mma_sfb,
+                cluster_layout_vmnk,
+                cluster_layout_sfb_vmnk,
+                sSFA,
+                sSFB,
+                sf_pipeline,
+                sf_producer_state,
+                sfb_desc_ptr=sfb_desc,
+            )
         return sf_producer_state
 
     @cute.jit
-    def _routed_operand(self, tensor: cute.Tensor, descriptors, num_experts: Int32,
-                        operand: cutlass.Constexpr[int], expert: Int32):
+    def _routed_operand(self, tensor: cute.Tensor, descriptors, num_experts: Int32, operand: cutlass.Constexpr[int], expert: Int32):
         """One routed operand for one expert: the view to tile, and the descriptor to read it with
         (``descriptors``: the kernel's routed_descriptors, None unless split_weights).
 
@@ -923,46 +1078,72 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         then their three scales.
         """
         if cutlass.const_expr(self.split_weights):
-            return tensor, routed_descriptors_pkg.descriptor_argument(
-                routed_descriptors_pkg.operand_descriptors(descriptors, num_experts, operand),
-                expert)
+            return tensor, routed_descriptors_pkg.descriptor_argument(routed_descriptors_pkg.operand_descriptors(descriptors, num_experts, operand), expert)
         return tensor[None, None, expert], None
 
     @cute.jit
-    def _load_scale_pair(self, sfa_atom: cute.CopyAtom, sfa: cute.Tensor, sfb_atom: cute.CopyAtom,
-                         sfb: cute.Tensor, row: Int32, column: Int32, cta_rank: Int32,
-                         k_tiles: Int32, tiled_mma, tiled_mma_sfb, cluster_layout_vmnk, cluster_layout_sfb_vmnk,
-                         sSFA: cute.Tensor, sSFB: cute.Tensor, sf_pipeline, sf_producer_state,
-                         sfb_desc_ptr=None):
+    def _load_scale_pair(
+        self,
+        sfa_atom: cute.CopyAtom,
+        sfa: cute.Tensor,
+        sfb_atom: cute.CopyAtom,
+        sfb: cute.Tensor,
+        row: Int32,
+        column: Int32,
+        cta_rank: Int32,
+        k_tiles: Int32,
+        tiled_mma,
+        tiled_mma_sfb,
+        cluster_layout_vmnk,
+        cluster_layout_sfb_vmnk,
+        sSFA: cute.Tensor,
+        sSFB: cute.Tensor,
+        sf_pipeline,
+        sf_producer_state,
+        sfb_desc_ptr=None,
+    ):
         copy_sfa, copy_sfb = mxgemm.make_sf_load_fns(
-            self.mxfp8_collective, tiled_mma, tiled_mma_sfb, cluster_layout_vmnk, cluster_layout_sfb_vmnk,
-            sfa_atom, sfa, sfb_atom, sfb, sSFA, sSFB, row, column, cta_rank,
-            sfb_desc_ptr=sfb_desc_ptr)
+            self.mxfp8_collective,
+            tiled_mma,
+            tiled_mma_sfb,
+            cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk,
+            sfa_atom,
+            sfa,
+            sfb_atom,
+            sfb,
+            sSFA,
+            sSFB,
+            row,
+            column,
+            cta_rank,
+            sfb_desc_ptr=sfb_desc_ptr,
+        )
         return self.mxfp8_collective.load_tma(sf_pipeline, sf_producer_state, [copy_sfa, copy_sfb], k_tiles)
 
     @cute.jit
     def _run_comm_prefix(
-            self,
-            x_peer_table: cute.Tensor,
-            combine_peer_table: cute.Tensor,
-            schedule_peer_rank: cute.Tensor,
-            schedule_peer_token_idx: cute.Tensor,
-            num_tokens_tensor: cute.Tensor,
-            y_routed: cute.Tensor,
-            x_routed_ready: cute.Tensor,
-            y_routed_ready: cute.Tensor,
-            y_routed_done: cute.Tensor,
-            stream_mbarriers: cute.Pointer,
-            arena: cute.Pointer,
-            cluster_index: Int32,
-            cta_rank: Int32,
-            hidden_size: Int32,
-            topk: Int32,
-            macrobatch_size: Int32,
-            minibatch_size: Int32,
-            num_comm_sms: Int32,
-            quant_outputs: list,
-        ) -> None:
+        self,
+        x_peer_table: cute.Tensor,
+        combine_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens_tensor: cute.Tensor,
+        y_routed: cute.Tensor,
+        x_routed_ready: cute.Tensor,
+        y_routed_ready: cute.Tensor,
+        y_routed_done: cute.Tensor,
+        stream_mbarriers: cute.Pointer,
+        arena: cute.Pointer,
+        cluster_index: Int32,
+        cta_rank: Int32,
+        hidden_size: Int32,
+        topk: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        quant_outputs: list,
+    ) -> None:
         """The communication CTAs' branch: the stream buffers' barriers, then the task stream.  ``hidden_size``
         here is the routed chain's hidden (the width of every row moved; the kernel passes its routed hidden);
         ``quant_outputs``: the plain row-major ``x_routed`` and ``x_routed_t`` and the two scale tensors the
@@ -976,17 +1157,49 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         num_tokens = num_tokens_tensor[0]
         comm_cta = cluster_index * Int32(CLUSTER_SIZE) + cta_rank
         self._forward_stream(
-            schedule_peer_rank, schedule_peer_token_idx, x_routed_ready, y_routed_ready, y_routed_done, y_routed,
-            arena, stream_mbarriers, num_tokens, hidden_size, topk, macrobatch_size, minibatch_size, comm_cta,
-            num_comm_sms, x_peer_table, combine_peer_table, quant_outputs)
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            x_routed_ready,
+            y_routed_ready,
+            y_routed_done,
+            y_routed,
+            arena,
+            stream_mbarriers,
+            num_tokens,
+            hidden_size,
+            topk,
+            macrobatch_size,
+            minibatch_size,
+            comm_cta,
+            num_comm_sms,
+            x_peer_table,
+            combine_peer_table,
+            quant_outputs,
+        )
 
     @cute.jit
-    def _run_swiglu(self, local: Int32, cta_rank: Int32,
-                    load_atoms, load_tensors, store_atoms, store_tensors,
-                    smem_layout, arena, barriers, phase_bits: Int32,
-                    gate_up_tile_ready, hidden_row_block_ready, intermediate_size: Int32,
-                    num_local_tokens: Int32, num_tokens: Int32, macro_size: Int32, swiglu_limit: Float32,
-                    situ_beta1=None, situ_beta2=None):
+    def _run_swiglu(
+        self,
+        local: Int32,
+        cta_rank: Int32,
+        load_atoms,
+        load_tensors,
+        store_atoms,
+        store_tensors,
+        smem_layout,
+        arena,
+        barriers,
+        phase_bits: Int32,
+        gate_up_tile_ready,
+        hidden_row_block_ready,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        num_tokens: Int32,
+        macro_size: Int32,
+        swiglu_limit: Float32,
+        situ_beta1=None,
+        situ_beta2=None,
+    ):
         """The shared expert's SwiGLU task (BF16): three 128x128 input pairs and one reusable Hidden
         tile per CTA.  The routed experts have no SwiGLU task: their fused FC1 epilogue computes and
         quantizes Hidden (``mxgemm.store_acc_fused_swiglu``).  ``situ_beta1`` / ``situ_beta2``: Float32
@@ -994,11 +1207,9 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         sg = cute.make_tensor(cute.recast_ptr(arena, smem_layout.inner, dtype=BFloat16), smem_layout.outer)
-        su = cute.make_tensor(cute.recast_ptr(arena + 3 * SWIGLU_TILE_BYTES,
-                             smem_layout.inner, dtype=BFloat16), smem_layout.outer)
+        su = cute.make_tensor(cute.recast_ptr(arena + 3 * SWIGLU_TILE_BYTES, smem_layout.inner, dtype=BFloat16), smem_layout.outer)
         hidden_layout = cute.select(smem_layout, mode=[0, 1])
-        sh = cute.make_tensor(cute.recast_ptr(arena + 6 * SWIGLU_TILE_BYTES,
-                             hidden_layout.inner, dtype=BFloat16), hidden_layout.outer)
+        sh = cute.make_tensor(cute.recast_ptr(arena + 6 * SWIGLU_TILE_BYTES, hidden_layout.inner, dtype=BFloat16), hidden_layout.outer)
         base_tile = (local * Int32(2) + cta_rank) * Int32(3)
         local_limit = Int32((num_local_tokens // 128) * (intermediate_size // 128))
         # The three loads are issued before the stage-consumption loop.
@@ -1009,19 +1220,36 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             valid = tile < local_limit
             if valid and thread == Int32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(barriers + stage, Int32(2 * SWIGLU_TILE_BYTES))
-                _counter_wait_gpu(gate_up_tile_ready,
-                    (global_row // Int32(2)) * self._column_tiles(intermediate_size) + column // Int32(2), Int32(4))
+                _counter_wait_gpu(gate_up_tile_ready, (global_row // Int32(2)) * self._column_tiles(intermediate_size) + column // Int32(2), Int32(4))
             if valid and warp == Int32(0):
                 cute.arch.sync_warp()
-                _issue_swiglu_tma_load(load_atoms[0], load_tensors[0], global_row, column,
-                    sg[None, None, stage], barriers + stage)
-                _issue_swiglu_tma_load(load_atoms[1], load_tensors[1], global_row, column,
-                    su[None, None, stage], barriers + stage)
+                _issue_swiglu_tma_load(load_atoms[0], load_tensors[0], global_row, column, sg[None, None, stage], barriers + stage)
+                _issue_swiglu_tma_load(load_atoms[1], load_tensors[1], global_row, column, su[None, None, stage], barriers + stage)
         for stage in cutlass.range(3, unroll=1):
             phase_bits = self._swiglu_stage(
-                False, Int32(stage), Int32(SHARED_SWIGLU), base_tile, Int32(0), local_limit, num_tokens, barriers,
-                phase_bits, sg, su, sh, arena, thread, swiglu_limit, intermediate_size, macro_size,
-                store_atoms, store_tensors, [], situ_beta1, situ_beta2)
+                False,
+                Int32(stage),
+                Int32(SHARED_SWIGLU),
+                base_tile,
+                Int32(0),
+                local_limit,
+                num_tokens,
+                barriers,
+                phase_bits,
+                sg,
+                su,
+                sh,
+                arena,
+                thread,
+                swiglu_limit,
+                intermediate_size,
+                macro_size,
+                store_atoms,
+                store_tensors,
+                [],
+                situ_beta1,
+                situ_beta2,
+            )
         if thread == Int32(0):
             cute.arch.cp_async_bulk_wait_group(0, read=False)
             for stage in cutlass.range_constexpr(3):
@@ -1033,12 +1261,31 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return phase_bits
 
     @cute.jit
-    def _swiglu_stage(self, routed: cutlass.Constexpr[bool], stage: Int32, kind: Int32, base_tile: Int32,
-                      global_base: Int32, local_limit: Int32, num_tokens: Int32, barriers: cute.Pointer,
-                      phase_bits: Int32, sg: cute.Tensor, su: cute.Tensor, sh: cute.Tensor,
-                      arena: cute.Pointer, thread: Int32, swiglu_limit: Float32, intermediate_size: Int32,
-                      macro_size: Int32, store_atoms: list, store_tensors: list, quant_outputs: list,
-                      situ_beta1=None, situ_beta2=None) -> Int32:
+    def _swiglu_stage(
+        self,
+        routed: cutlass.Constexpr[bool],
+        stage: Int32,
+        kind: Int32,
+        base_tile: Int32,
+        global_base: Int32,
+        local_limit: Int32,
+        num_tokens: Int32,
+        barriers: cute.Pointer,
+        phase_bits: Int32,
+        sg: cute.Tensor,
+        su: cute.Tensor,
+        sh: cute.Tensor,
+        arena: cute.Pointer,
+        thread: Int32,
+        swiglu_limit: Float32,
+        intermediate_size: Int32,
+        macro_size: Int32,
+        store_atoms: list,
+        store_tensors: list,
+        quant_outputs: list,
+        situ_beta1=None,
+        situ_beta2=None,
+    ) -> Int32:
         """One SwiGLU input stage: wait, compute Hidden, then quantize (routed) or store BF16 (shared).
         ``situ_beta1`` / ``situ_beta2``: Float32 in the is_situ variant, None (unread) otherwise.
 
@@ -1056,18 +1303,15 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         if valid:
             cute.arch.mbarrier_wait(barriers + stage, (phase_bits >> stage) & Int32(1))
             phase_bits = phase_bits ^ (Int32(1) << stage)
-            copy_128b = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
+            copy_128b = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
             values = cute.make_rmem_tensor((64,), BFloat16)
             r_gate = cute.make_rmem_tensor((8,), BFloat16)
             r_up = cute.make_rmem_tensor((8,), BFloat16)
             for group in cutlass.range_constexpr(8):
                 row = thread // Int32(16) + Int32(group * 16)
                 column_group = thread % Int32(16)
-                s_gate_group = cute.coalesce(cute.local_tile(
-                    sg[None, None, stage], (1, 8), (row, column_group)))
-                s_up_group = cute.coalesce(cute.local_tile(
-                    su[None, None, stage], (1, 8), (row, column_group)))
+                s_gate_group = cute.coalesce(cute.local_tile(sg[None, None, stage], (1, 8), (row, column_group)))
+                s_up_group = cute.coalesce(cute.local_tile(su[None, None, stage], (1, 8), (row, column_group)))
                 cute.copy(copy_128b, s_gate_group, r_gate)
                 cute.copy(copy_128b, s_up_group, r_up)
                 for element in cutlass.range_constexpr(8):
@@ -1076,21 +1320,20 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                     if cutlass.const_expr(self.is_clamped):
                         # The clamp is a single min.f32 / max.f32 each.
                         gate = cute.arch.fmin(gate, Float32(swiglu_limit))
-                        up = cute.arch.fmin(cute.arch.fmax(up, -Float32(swiglu_limit)),
-                                            Float32(swiglu_limit))
-                    values[group * 8 + element] = glu_forward(
-                        gate, up, self.is_situ, situ_beta1, situ_beta2).to(BFloat16)
+                        up = cute.arch.fmin(cute.arch.fmax(up, -Float32(swiglu_limit)), Float32(swiglu_limit))
+                    values[group * 8 + element] = glu_forward(gate, up, self.is_situ, situ_beta1, situ_beta2).to(BFloat16)
             if cutlass.const_expr(routed):
                 self._quantize_hidden_tile(
-                    values, arena, stage, thread, global_row % Int32(macro_size // 128), column,
-                    intermediate_size, macro_size, quant_outputs)
+                    values, arena, stage, thread, global_row % Int32(macro_size // 128), column, intermediate_size, macro_size, quant_outputs
+                )
             else:
                 self._store_hidden_bf16(values, sh, thread, global_row, column, store_atoms, store_tensors)
         return phase_bits
 
     @cute.jit
-    def _store_hidden_bf16(self, values: cute.Tensor, sh: cute.Tensor, thread: Int32,
-                           global_row: Int32, column: Int32, store_atoms: list, store_tensors: list) -> None:
+    def _store_hidden_bf16(
+        self, values: cute.Tensor, sh: cute.Tensor, thread: Int32, global_row: Int32, column: Int32, store_atoms: list, store_tensors: list
+    ) -> None:
         """One shared BF16 Hidden tile (the routed one is e4m3): wait the previous store's
         read, stage it, TMA store."""
         copy_128b = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
@@ -1100,8 +1343,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         for group in cutlass.range_constexpr(8):
             row = thread // Int32(16) + Int32(group * 16)
             column_group = thread % Int32(16)
-            s_hidden_group = cute.coalesce(cute.local_tile(
-                sh, (1, 8), (row, column_group)))
+            s_hidden_group = cute.coalesce(cute.local_tile(sh, (1, 8), (row, column_group)))
             r_hidden_group = cute.local_tile(values, (8,), (group,))
             cute.copy(copy_128b, r_hidden_group, s_hidden_group)
         cute.arch.fence_view_async_shared()
@@ -1111,9 +1353,18 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             cute.arch.cp_async_bulk_commit_group()
 
     @cute.jit
-    def _quantize_hidden_tile(self, values: cute.Tensor, arena: cute.Pointer, stage: Int32,
-                              thread: Int32, row: Int32, column: Int32, intermediate_size: Int32,
-                              macro_size: Int32, quant_outputs: list) -> None:
+    def _quantize_hidden_tile(
+        self,
+        values: cute.Tensor,
+        arena: cute.Pointer,
+        stage: Int32,
+        thread: Int32,
+        row: Int32,
+        column: Int32,
+        intermediate_size: Int32,
+        macro_size: Int32,
+        quant_outputs: list,
+    ) -> None:
         """Quantize and store one 128 x 128 routed Hidden tile (the backward's replayed routed SwiGLU).
 
         Hidden goes to the plain (unswizzled) 128 x 128 tile, ``quantize_tile`` writes the normal
@@ -1124,8 +1375,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         hidden_fp8_atom, hidden_fp8, hidden_t_atom, hidden_t, hidden_sc, hidden_sc_t = quant_outputs
         copy_128b = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), BFloat16, num_bits_per_copy=128)
         hidden = arena + 6 * SWIGLU_TILE_BYTES
-        sh_plain = cute.make_tensor(cute.recast_ptr(hidden, dtype=BFloat16),
-                                    cute.make_layout((SWIGLU_TILE_M, SWIGLU_TILE_N), stride=(SWIGLU_TILE_N, 1)))
+        sh_plain = cute.make_tensor(cute.recast_ptr(hidden, dtype=BFloat16), cute.make_layout((SWIGLU_TILE_M, SWIGLU_TILE_N), stride=(SWIGLU_TILE_N, 1)))
         for group in cutlass.range_constexpr(8):
             tile_row = thread // Int32(16) + Int32(group * 16)
             column_group = thread % Int32(16)
@@ -1137,29 +1387,35 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         # Split passes: all 256 threads, the transposed pass on threads 0-127 and the normal pass on 128-255
         # side by side.  The per-block arithmetic does not depend on the split.  Neither output overlaps the
         # plain Hidden tile, so the passes need no barrier between their loads and stores.
-        quantize_tile(hidden, payload, payload + QUANT_FP8_TILE_BYTES, payload_t, payload_t + QUANT_FP8_TILE_BYTES,
-                      thread, SWIGLU_TILE_N, True, True, True)
+        quantize_tile(hidden, payload, payload + QUANT_FP8_TILE_BYTES, payload_t, payload_t + QUANT_FP8_TILE_BYTES, thread, SWIGLU_TILE_N, True, True, True)
         cute.arch.sync_threads()
         if thread == Int32(0):
             # The issuing thread's proxy fence, after the block sync and before its TMA stores.
             cute.arch.fence_view_async_shared()
             tile_layout = cute.make_layout((QUANT_TILE, QUANT_TILE), stride=(QUANT_TILE, 1))
-            mxgemm.store_tile(hidden_fp8_atom, hidden_fp8, (QUANT_TILE, QUANT_TILE), (row, column),
-                            cute.make_tensor(cute.recast_ptr(payload, dtype=Float8E4M3FN), tile_layout))
+            mxgemm.store_tile(
+                hidden_fp8_atom,
+                hidden_fp8,
+                (QUANT_TILE, QUANT_TILE),
+                (row, column),
+                cute.make_tensor(cute.recast_ptr(payload, dtype=Float8E4M3FN), tile_layout),
+            )
             cute.arch.cp_async_bulk_commit_group()
             tma_store_1d_raw(
-                hidden_sc.iterator.toint()
-                + (Int64(row) * Int64(intermediate_size // Int32(QUANT_TILE)) + Int64(column))
-                * Int64(QUANT_SF_TILE_BYTES),
-                payload + QUANT_FP8_TILE_BYTES, Int32(QUANT_SF_TILE_BYTES))
+                hidden_sc.iterator.toint() + (Int64(row) * Int64(intermediate_size // Int32(QUANT_TILE)) + Int64(column)) * Int64(QUANT_SF_TILE_BYTES),
+                payload + QUANT_FP8_TILE_BYTES,
+                Int32(QUANT_SF_TILE_BYTES),
+            )
             cute.arch.cp_async_bulk_commit_group()
-            mxgemm.store_tile(hidden_t_atom, hidden_t, (QUANT_TILE, QUANT_TILE), (column, row),
-                              cute.make_tensor(cute.recast_ptr(payload_t, dtype=Float8E4M3FN), tile_layout))
+            mxgemm.store_tile(
+                hidden_t_atom, hidden_t, (QUANT_TILE, QUANT_TILE), (column, row), cute.make_tensor(cute.recast_ptr(payload_t, dtype=Float8E4M3FN), tile_layout)
+            )
             cute.arch.cp_async_bulk_commit_group()
             tma_store_1d_raw(
-                hidden_sc_t.iterator.toint()
-                + (Int64(column) * Int64(macro_size // Int32(QUANT_TILE)) + Int64(row)) * Int64(QUANT_SF_TILE_BYTES),
-                payload_t + QUANT_FP8_TILE_BYTES, Int32(QUANT_SF_TILE_BYTES))
+                hidden_sc_t.iterator.toint() + (Int64(column) * Int64(macro_size // Int32(QUANT_TILE)) + Int64(row)) * Int64(QUANT_SF_TILE_BYTES),
+                payload_t + QUANT_FP8_TILE_BYTES,
+                Int32(QUANT_SF_TILE_BYTES),
+            )
             cute.arch.cp_async_bulk_commit_group()
 
     @cute.jit
@@ -1171,8 +1427,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return size // Int32(MLP_TILE_COLUMNS)
 
     @cute.jit
-    def _task_counts(self, num_tokens: Int32, shared_hidden_size: Int32, routed_hidden_size: Int32,
-                     intermediate_size: Int32, num_local_tokens: Int32, macro_size: Int32, mini_size: Int32):
+    def _task_counts(
+        self,
+        num_tokens: Int32,
+        shared_hidden_size: Int32,
+        routed_hidden_size: Int32,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        macro_size: Int32,
+        mini_size: Int32,
+    ):
         """The per-launch task-table constants (the shared task counts, the tasks per minibatch, the
         minibatches per macrobatch and those of the last macrobatch), computed once per CTA before the
         task loop.  The routed group is the fused one: FC1 tasks of 256 rows x 128 Hidden columns, then
@@ -1199,13 +1463,21 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             macro_minis = macro_size // mini_size
             num_macros = _ceil_div_i32(num_tokens, macro_size)
             last_minis = _ceil_div_i32(num_tokens, mini_size) - (num_macros - Int32(1)) * macro_minis
-        return (shared_gate, shared_swiglu, shared_total, mini_gate_up, mini_total,
-                macro_minis, num_macros, last_minis)
+        return (shared_gate, shared_swiglu, shared_total, mini_gate_up, mini_total, macro_minis, num_macros, last_minis)
 
     @cute.jit
-    def _decode_task_hoisted(self, index: Int32, shared_gate: Int32, shared_swiglu: Int32, shared_total: Int32,
-                             mini_gate_up: Int32, mini_total: Int32, macro_minis: Int32,
-                             num_macros: Int32, last_minis: Int32):
+    def _decode_task_hoisted(
+        self,
+        index: Int32,
+        shared_gate: Int32,
+        shared_swiglu: Int32,
+        shared_total: Int32,
+        mini_gate_up: Int32,
+        mini_total: Int32,
+        macro_minis: Int32,
+        num_macros: Int32,
+        last_minis: Int32,
+    ):
         """CLC task ``index`` -> (kind, index within the kind, macrobatch, minibatch) from ``_task_counts``'
         constants: two runtime divisions per task (by the tasks per minibatch and by the minibatches per
         macrobatch).  The shared group comes first; the routed minibatches follow, the last macrobatch's
@@ -1283,10 +1555,23 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return is_swiglu
 
     @cute.jit
-    def _decode_gemm_task(self, kind: Int32, local: Int32, macro: Int32, mini: Int32,
-                          tokens_per_expert: cute.Tensor, expert_cu_end: cute.Tensor, expert_stride: Int32,
-                          expert_groups: Int32, shared_hidden_size: Int32, routed_hidden_size: Int32,
-                          intermediate_size: Int32, num_local_tokens: Int32, macro_size: Int32, mini_size: Int32):
+    def _decode_gemm_task(
+        self,
+        kind: Int32,
+        local: Int32,
+        macro: Int32,
+        mini: Int32,
+        tokens_per_expert: cute.Tensor,
+        expert_cu_end: cute.Tensor,
+        expert_stride: Int32,
+        expert_groups: Int32,
+        shared_hidden_size: Int32,
+        routed_hidden_size: Int32,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        macro_size: Int32,
+        mini_size: Int32,
+    ):
         """``(row, column, expert)`` of a GEMM task.
 
         Shared: a swizzled tile of the local tokens.  Routed: the minibatch's row blocks that fall
@@ -1314,8 +1599,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         elif cutlass.const_expr(not self.has_shared):
             first_mini_row = (macro * macro_size + mini * mini_size) // Int32(MLP_TILE_ROWS)
             valid, owner, row_block, tile_column, _ = _routed_expert_tile_i32(
-                tokens_per_expert, expert_cu_end, expert_stride, expert_groups, self.task_decode,
-                first_mini_row, mini_size // Int32(MLP_TILE_ROWS), column_blocks, local)
+                tokens_per_expert,
+                expert_cu_end,
+                expert_stride,
+                expert_groups,
+                self.task_decode,
+                first_mini_row,
+                mini_size // Int32(MLP_TILE_ROWS),
+                column_blocks,
+                local,
+            )
             if valid != Int32(0):
                 row = row_block - macro * (macro_size // Int32(MLP_TILE_ROWS))
                 column = tile_column
@@ -1324,8 +1617,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             if kind >= Int32(ROUTED_GATE_UP):
                 first_mini_row = (macro * macro_size + mini * mini_size) // Int32(MLP_TILE_ROWS)
                 valid, owner, row_block, tile_column, _ = _routed_expert_tile_i32(
-                    tokens_per_expert, expert_cu_end, expert_stride, expert_groups, self.task_decode,
-                    first_mini_row, mini_size // Int32(MLP_TILE_ROWS), column_blocks, local)
+                    tokens_per_expert,
+                    expert_cu_end,
+                    expert_stride,
+                    expert_groups,
+                    self.task_decode,
+                    first_mini_row,
+                    mini_size // Int32(MLP_TILE_ROWS),
+                    column_blocks,
+                    local,
+                )
                 if valid != Int32(0):
                     row = row_block - macro * (macro_size // Int32(MLP_TILE_ROWS))
                     column = tile_column
@@ -1336,26 +1637,51 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return row, column, expert
 
     @cute.jit
-    def _load_gemm(self, a_atom: cute.CopyAtom, a_tensor: cute.Tensor, b_atom: cute.CopyAtom, b_tensor: cute.Tensor,
-                  tiled_mma, sA: cute.Tensor, sB: cute.Tensor,
-                  row: Int32, column: Int32, cta_rank: Int32,
-                  k_tiles: Int32, ab_pipeline, ab_producer_state,
-                  k_tile: cutlass.Constexpr[int] = gemm.K_TILE, b_desc_ptr=None):
+    def _load_gemm(
+        self,
+        a_atom: cute.CopyAtom,
+        a_tensor: cute.Tensor,
+        b_atom: cute.CopyAtom,
+        b_tensor: cute.Tensor,
+        tiled_mma,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        row: Int32,
+        column: Int32,
+        cta_rank: Int32,
+        k_tiles: Int32,
+        ab_pipeline,
+        ab_producer_state,
+        k_tile: cutlass.Constexpr[int] = gemm.K_TILE,
+        b_desc_ptr=None,
+    ):
         thr_mma = tiled_mma.get_slice(cta_rank)
         a_tile = cute.local_tile(a_tensor, (256, k_tile), (row, None))
         b_tile = cute.local_tile(b_tensor, (256, k_tile), (column, None))
         copy_A = _make_tma_block_load_fn(a_atom, thr_mma.partition_A(a_tile), sA)
-        copy_B = _make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB,
-                                         tma_desc_ptr=b_desc_ptr)
+        copy_B = _make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB, tma_desc_ptr=b_desc_ptr)
         # Producer loop: try_acquire peek, acquire (arms the transaction barrier), TMA issue, advance.
         return self.collective.load_tma(ab_pipeline, ab_producer_state, [copy_A, copy_B], k_tiles)
 
     @cute.jit
-    def _load_gate_up(self, a_atom: cute.CopyAtom, a_tensor: cute.Tensor, b_atom: cute.CopyAtom,
-                      b_tensor: cute.Tensor, tiled_mma, sA: cute.Tensor, sB: cute.Tensor,
-                      row: Int32, column: Int32, cta_rank: Int32,
-                      k_tiles: Int32, ab_pipeline, ab_producer_state,
-                      k_tile: cutlass.Constexpr[int] = gemm.K_TILE, b_desc_ptr=None):
+    def _load_gate_up(
+        self,
+        a_atom: cute.CopyAtom,
+        a_tensor: cute.Tensor,
+        b_atom: cute.CopyAtom,
+        b_tensor: cute.Tensor,
+        tiled_mma,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        row: Int32,
+        column: Int32,
+        cta_rank: Int32,
+        k_tiles: Int32,
+        ab_pipeline,
+        ab_producer_state,
+        k_tile: cutlass.Constexpr[int] = gemm.K_TILE,
+        b_desc_ptr=None,
+    ):
         """The fused FC1's operands: A as ``_load_gemm``; B is this CTA's own weights (``b_tensor``:
         rank 0 the Gate weights, rank 1 the Up weights), rows ``[128 c, 128 c + 128)`` of the
         128-column tile ``c``.  The 2-CTA partition gives rank r half r of a 256-row tile, so the
@@ -1366,96 +1692,180 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         b_view = cute.domain_offset((_fc1_half_offset(column, cta_rank), Int32(0)), b_tensor)
         b_tile = cute.local_tile(b_view, (256, k_tile), (column // Int32(2), None))
         copy_A = _make_tma_block_load_fn(a_atom, thr_mma.partition_A(a_tile), sA)
-        copy_B = _make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB,
-                                         tma_desc_ptr=b_desc_ptr)
+        copy_B = _make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB, tma_desc_ptr=b_desc_ptr)
         return self.collective.load_tma(ab_pipeline, ab_producer_state, [copy_A, copy_B], k_tiles)
 
     @cute.jit
-    def _epilogue_gemm(self, d_atom: cute.CopyAtom, d_tensor: cute.Tensor, tiled_mma, epi_tile,
-                       sD: cute.Tensor, acc_ptr, acc_pipeline, acc_consumer_state,
-                       thread: Int32, cta_rank: Int32, row: Int32, column: Int32,
-                       kind: Int32, macro: Int32, mini: Int32,
-                       num_tokens: Int32, gate_up_tile_ready, y_routed_ready, y_routed_done,
-                       hidden_size: Int32, intermediate_size: Int32,
-                       macro_size: Int32, mini_size: Int32,
-                       is_routed_down: cutlass.Constexpr[bool] = False,
-                       is_shared_down: cutlass.Constexpr[bool] = False):
+    def _epilogue_gemm(
+        self,
+        d_atom: cute.CopyAtom,
+        d_tensor: cute.Tensor,
+        tiled_mma,
+        epi_tile,
+        sD: cute.Tensor,
+        acc_ptr,
+        acc_pipeline,
+        acc_consumer_state,
+        thread: Int32,
+        cta_rank: Int32,
+        row: Int32,
+        column: Int32,
+        kind: Int32,
+        macro: Int32,
+        mini: Int32,
+        num_tokens: Int32,
+        gate_up_tile_ready,
+        y_routed_ready,
+        y_routed_done,
+        hidden_size: Int32,
+        intermediate_size: Int32,
+        macro_size: Int32,
+        mini_size: Int32,
+        is_routed_down: cutlass.Constexpr[bool] = False,
+        is_shared_down: cutlass.Constexpr[bool] = False,
+    ):
         """The BF16 epilogue of the shared GEMMs and the routed Down: eight D3 stores, then the
         task's counter (``gate_up_tile_ready`` for the shared Gate / Up, ``y_routed_ready`` for the routed Down)."""
         collective = self.collective
-        fake = tiled_mma.make_fragment_C(cute.append(
-            tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
+        fake = tiled_mma.make_fragment_C(cute.append(tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
         acc_tensor = cute.make_tensor(acc_ptr, fake.layout)
-        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(
-            thread, acc_tensor, epi_tile, True)
+        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(thread, acc_tensor, epi_tile, True)
         r_d = cute.make_rmem_tensor(r_acc.shape, Float32)
-        r2s, r_d_partition, s_d_partition = collective.epilog_smem_store_and_partition(
-            t2r, collective.d_layout, BFloat16, r_d, sD, thread)
-        acc_partition = cute.group_modes(
-            acc_partition[None, None, None, None, None, 0], 3, 5)
+        r2s, r_d_partition, s_d_partition = collective.epilog_smem_store_and_partition(t2r, collective.d_layout, BFloat16, r_d, sD, thread)
+        acc_partition = cute.group_modes(acc_partition[None, None, None, None, None, 0], 3, 5)
         copy_D, _, _ = collective.epilog_gmem_copy_and_partition(
-            d_atom, d_tensor, collective.cta_tile_shape_mnk[:2], epi_tile, sD,
-            (row * Int32(2) + cta_rank, column, Int32(0), Int32(0)))
+            d_atom, d_tensor, collective.cta_tile_shape_mnk[:2], epi_tile, sD, (row * Int32(2) + cta_rank, column, Int32(0), Int32(0))
+        )
         acc_consumer_state = self._epilogue_bf16(
-            collective, t2r, r2s, acc_partition, r_acc, r_d_partition, s_d_partition, copy_D,
-            acc_pipeline, acc_consumer_state, thread, cta_rank, row, kind, macro, num_tokens,
-            y_routed_done, hidden_size, macro_size, is_routed_down=is_routed_down)
+            collective,
+            t2r,
+            r2s,
+            acc_partition,
+            r_acc,
+            r_d_partition,
+            s_d_partition,
+            copy_D,
+            acc_pipeline,
+            acc_consumer_state,
+            thread,
+            cta_rank,
+            row,
+            kind,
+            macro,
+            num_tokens,
+            y_routed_done,
+            hidden_size,
+            macro_size,
+            is_routed_down=is_routed_down,
+        )
         if cutlass.const_expr(not is_shared_down):
             gemm.finish_store(thread)
             if thread == Int32(0):
                 if cutlass.const_expr(is_routed_down):
                     _counter_arrive_release_gpu(y_routed_ready, macro * Int32(macro_size // mini_size) + mini)
                 else:
-                    _counter_arrive_release_gpu(gate_up_tile_ready,
-                                                row * self._column_tiles(intermediate_size) + column)
+                    _counter_arrive_release_gpu(gate_up_tile_ready, row * self._column_tiles(intermediate_size) + column)
         return acc_consumer_state
 
     @cute.jit
-    def _epilogue_gate_up_fused(self, tiled_mma, epi_tile, acc_ptr, acc_pipeline, acc_consumer_state,
-                                thread: Int32, cta_rank: Int32, row: Int32, column: Int32, macro: Int32,
-                                hidden_row_block_ready, intermediate_size: Int32, num_local_tokens: Int32,
-                                macro_size: Int32, swiglu_limit: Float32, atoms: list, tensors: list,
-                                d_stages: cute.Pointer, situ_beta1=None, situ_beta2=None):
+    def _epilogue_gate_up_fused(
+        self,
+        tiled_mma,
+        epi_tile,
+        acc_ptr,
+        acc_pipeline,
+        acc_consumer_state,
+        thread: Int32,
+        cta_rank: Int32,
+        row: Int32,
+        column: Int32,
+        macro: Int32,
+        hidden_row_block_ready,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        macro_size: Int32,
+        swiglu_limit: Float32,
+        atoms: list,
+        tensors: list,
+        d_stages: cute.Pointer,
+        situ_beta1=None,
+        situ_beta2=None,
+    ):
         """The fused routed FC1 epilogue (``mxgemm.store_acc_fused_swiglu``): the BF16 Gate / Up
-        context, Hidden quantized in both layouts, its two scale tiles; then ``hidden_row_block_ready`` of the
-        256-row block, once per CTA (``2 x (intermediate / 128)`` arrivals per block, the Down's
+        context, Hidden quantized in normal layout with its scales (the transposed Hidden/scale pair is
+        left unwritten and populated by the backward's fused SwiGLU epilogue); then ``hidden_row_block_ready``
+        of the 256-row block, once per CTA (``2 x (intermediate / 128)`` arrivals per block, the Down's
         expectation).  ``situ_beta1`` / ``situ_beta2``: Float32 in the is_situ variant, None otherwise."""
         collective = self.collective
-        fake = tiled_mma.make_fragment_C(cute.append(
-            tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
+        fake = tiled_mma.make_fragment_C(cute.append(tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
         acc_tensor = cute.make_tensor(acc_ptr, fake.layout)
-        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(
-            thread, acc_tensor, epi_tile, True)
-        acc_partition = cute.group_modes(
-            acc_partition[None, None, None, None, None, 0], 3, 5)
+        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(thread, acc_tensor, epi_tile, True)
+        acc_partition = cute.group_modes(acc_partition[None, None, None, None, None, 0], 3, 5)
         acc_consumer_state = mxgemm.store_acc_fused_swiglu(
-            collective, t2r, acc_partition, r_acc,
-            atoms[_Mx.GATE_BF16], tensors[_Mx.GATE_BF16], atoms[_Mx.UP_BF16], tensors[_Mx.UP_BF16],
-            atoms[_Mx.HIDDEN_FP8], tensors[_Mx.HIDDEN_FP8], tensors[_Mx.HIDDEN_SC].iterator,
-            atoms[_Mx.HIDDEN_T], tensors[_Mx.HIDDEN_T], tensors[_Mx.HIDDEN_SC_T].iterator,
-            intermediate_size // Int32(QUANT_TILE), macro_size // Int32(QUANT_TILE), d_stages,
-            row * Int32(2) + cta_rank, column, self.is_clamped, swiglu_limit,
-            acc_pipeline, acc_consumer_state, thread, self.is_situ, situ_beta1, situ_beta2)
+            collective,
+            t2r,
+            acc_partition,
+            r_acc,
+            atoms[_Mx.GATE_BF16],
+            tensors[_Mx.GATE_BF16],
+            atoms[_Mx.UP_BF16],
+            tensors[_Mx.UP_BF16],
+            atoms[_Mx.HIDDEN_FP8],
+            tensors[_Mx.HIDDEN_FP8],
+            tensors[_Mx.HIDDEN_SC].iterator,
+            atoms[_Mx.HIDDEN_T],
+            tensors[_Mx.HIDDEN_T],
+            tensors[_Mx.HIDDEN_SC_T].iterator,
+            intermediate_size // Int32(QUANT_TILE),
+            macro_size // Int32(QUANT_TILE),
+            d_stages,
+            row * Int32(2) + cta_rank,
+            column,
+            self.is_clamped,
+            swiglu_limit,
+            acc_pipeline,
+            acc_consumer_state,
+            thread,
+            self.is_situ,
+            situ_beta1,
+            situ_beta2,
+        )
         gemm.finish_store(thread)
         if thread == Int32(0):
-            _counter_arrive_release_gpu(
-                hidden_row_block_ready, Int32(num_local_tokens // 256) + macro * Int32(macro_size // 256) + row)
+            _counter_arrive_release_gpu(hidden_row_block_ready, Int32(num_local_tokens // 256) + macro * Int32(macro_size // 256) + row)
         return acc_consumer_state
 
     @cute.jit
-    def _epilogue_bf16(self, collective, t2r, r2s, acc_partition, r_acc, r_d_partition, s_d_partition,
-                       copy_D, acc_pipeline, acc_consumer_state, thread: Int32, cta_rank: Int32,
-                       row: Int32, kind: Int32, macro: Int32, num_tokens: Int32, y_routed_done,
-                       hidden_size: Int32, macro_size: Int32,
-                       is_routed_down: cutlass.Constexpr[bool] = False):
+    def _epilogue_bf16(
+        self,
+        collective,
+        t2r,
+        r2s,
+        acc_partition,
+        r_acc,
+        r_d_partition,
+        s_d_partition,
+        copy_D,
+        acc_pipeline,
+        acc_consumer_state,
+        thread: Int32,
+        cta_rank: Int32,
+        row: Int32,
+        kind: Int32,
+        macro: Int32,
+        num_tokens: Int32,
+        y_routed_done,
+        hidden_size: Int32,
+        macro_size: Int32,
+        is_routed_down: cutlass.Constexpr[bool] = False,
+    ):
         """The BF16 epilogue: the accumulator to registers, TMEM released, eight D3 stores."""
         # Accumulator hand-off: wait full, load the eight N32 fragments,
         # release TMEM on the last one (per-warp elect, both CTAs), advance.
         acc_pipeline.consumer_wait(acc_consumer_state)
         registers = cute.make_rmem_tensor(cute.append(r_d_partition.shape, 8), BFloat16)
         for subtile in cutlass.range_constexpr(8):
-            collective.epi_load_acc_subtile(t2r, r2s, acc_partition, r_acc, r_d_partition,
-                                            (0, subtile), acc_pipeline, acc_consumer_state, 7)
+            collective.epi_load_acc_subtile(t2r, r2s, acc_partition, r_acc, r_d_partition, (0, subtile), acc_pipeline, acc_consumer_state, 7)
             registers[None, None, None, subtile].store(r_d_partition.load().to(BFloat16))
         acc_consumer_state.advance()
         # Down cannot overwrite this macro ring before the older Y was sent.
@@ -1465,42 +1875,68 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 previous_rows = cutlass.min(Int32(macro_size), num_tokens - previous_offset)
                 first_row = row * Int32(256) + cta_rank * Int32(128)
                 if first_row < previous_rows:
-                    _counter_wait_gpu(y_routed_done, (previous_offset + first_row) // Int32(128),
-                                      Int32(Y_DONE_ROW_TILES) * _ceil_div_i32(hidden_size, Int32(Y_DONE_COLUMNS)))
+                    _counter_wait_gpu(
+                        y_routed_done, (previous_offset + first_row) // Int32(128), Int32(Y_DONE_ROW_TILES) * _ceil_div_i32(hidden_size, Int32(Y_DONE_COLUMNS))
+                    )
         gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread)
         return acc_consumer_state
 
     @cute.jit
-    def __call__(self,
-        x_peer_table: cute.Tensor, combine_peer_table: cute.Tensor,
-        schedule_peer_rank: cute.Tensor, schedule_peer_token_idx: cute.Tensor,
-        num_tokens: cute.Tensor, tokens_per_expert: cute.Tensor,
-        x_shared: cute.Tensor, x_routed: cute.Tensor,
-        shared_gate_weights: cute.Tensor, routed_gate_weights: cute.Tensor,
-        shared_up_weights: cute.Tensor, routed_up_weights: cute.Tensor,
-        shared_down_weights: cute.Tensor, routed_down_weights: cute.Tensor,
+    def __call__(
+        self,
+        x_peer_table: cute.Tensor,
+        combine_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens: cute.Tensor,
+        tokens_per_expert: cute.Tensor,
+        x_shared: cute.Tensor,
+        x_routed: cute.Tensor,
+        shared_gate_weights: cute.Tensor,
+        routed_gate_weights: cute.Tensor,
+        shared_up_weights: cute.Tensor,
+        routed_up_weights: cute.Tensor,
+        shared_down_weights: cute.Tensor,
+        routed_down_weights: cute.Tensor,
         gate_shared: cute.Tensor,
         up_shared: cute.Tensor,
-        hidden_shared: cute.Tensor, hidden_routed: cute.Tensor,
-        y_shared: cute.Tensor, y_routed: cute.Tensor,
-        gate_up_tile_ready: cute.Tensor, hidden_row_block_ready: cute.Tensor,
-        x_routed_ready: cute.Tensor, y_routed_ready: cute.Tensor, y_routed_done: cute.Tensor,
+        hidden_shared: cute.Tensor,
+        hidden_routed: cute.Tensor,
+        y_shared: cute.Tensor,
+        y_routed: cute.Tensor,
+        gate_up_tile_ready: cute.Tensor,
+        hidden_row_block_ready: cute.Tensor,
+        x_routed_ready: cute.Tensor,
+        y_routed_ready: cute.Tensor,
+        y_routed_done: cute.Tensor,
         # (6, num_local_experts) int64 base addresses -- Gate, Up, Down payloads then their three
         # scales -- and the 6 * num_local_experts * 128 bytes their descriptors live in.  Both are
         # one-element placeholders unless split_weights is set.
-        routed_storage_tables: cute.Tensor, routed_descriptors: cute.Tensor,
+        routed_storage_tables: cute.Tensor,
+        routed_descriptors: cute.Tensor,
         # Nonzero when routed_descriptors has to be built by this launch: once per set of address
         # tables (persistent_bf16_fwd.RoutedDescriptors).
         build_descriptors: Int32,
-        routed_gate_weights_sc: cute.Tensor, routed_up_weights_sc: cute.Tensor,
+        routed_gate_weights_sc: cute.Tensor,
+        routed_up_weights_sc: cute.Tensor,
         routed_down_weights_sc: cute.Tensor,
-        x_routed_sc: cute.Tensor, x_routed_t: cute.Tensor, x_routed_sc_t: cute.Tensor,
-        gate_routed_bf16: cute.Tensor, up_routed_bf16: cute.Tensor,
-        hidden_routed_sc: cute.Tensor, hidden_routed_t: cute.Tensor, hidden_routed_sc_t: cute.Tensor,
-        intermediate_size: Int32, num_local_experts: Int32, topk: Int32,
-        num_local_tokens: Int32, schedule_capacity: Int32,
-        macrobatch_size: Int32, minibatch_size: Int32,
-        num_comm_sms: Int32, swiglu_limit: Float32,
+        x_routed_sc: cute.Tensor,
+        x_routed_t: cute.Tensor,
+        x_routed_sc_t: cute.Tensor,
+        gate_routed_bf16: cute.Tensor,
+        up_routed_bf16: cute.Tensor,
+        hidden_routed_sc: cute.Tensor,
+        hidden_routed_t: cute.Tensor,
+        hidden_routed_sc_t: cute.Tensor,
+        intermediate_size: Int32,
+        num_local_experts: Int32,
+        topk: Int32,
+        num_local_tokens: Int32,
+        schedule_capacity: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        swiglu_limit: Float32,
         # The Up half's first row when Gate and Up are one combined FC1 parameter, 0 otherwise (in rows,
         # for the payload and the scale alike).  Both weight arguments then name the full tensor and its
         # full scale, and Up is read that far down from Gate.
@@ -1508,35 +1944,116 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         # SiTU-GLU's two betas; unread unless is_situ.
         situ_beta1: Float32,
         situ_beta2: Float32,
-        stream: cuda.CUstream):
+        stream: cuda.CUstream,
+    ):
         self._launch(
-            x_peer_table, combine_peer_table, schedule_peer_rank, schedule_peer_token_idx,
-            num_tokens, tokens_per_expert, x_shared, x_routed,
-            shared_gate_weights, routed_gate_weights, shared_up_weights, routed_up_weights,
-            shared_down_weights, routed_down_weights, gate_shared, up_shared,
-            hidden_shared, hidden_routed, y_shared, y_routed,
-            gate_up_tile_ready, hidden_row_block_ready, x_routed_ready, y_routed_ready, y_routed_done,
-            intermediate_size, num_local_experts, topk, num_local_tokens, schedule_capacity,
-            macrobatch_size, minibatch_size, num_comm_sms, swiglu_limit, stream,
-            routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-            x_routed_sc, x_routed_t, x_routed_sc_t, (gate_routed_bf16, up_routed_bf16),
-            hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t,
-            up_row_offset, routed_storage_tables, routed_descriptors, situ_beta1, situ_beta2,
-            build_descriptors)
+            x_peer_table,
+            combine_peer_table,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            num_tokens,
+            tokens_per_expert,
+            x_shared,
+            x_routed,
+            shared_gate_weights,
+            routed_gate_weights,
+            shared_up_weights,
+            routed_up_weights,
+            shared_down_weights,
+            routed_down_weights,
+            gate_shared,
+            up_shared,
+            hidden_shared,
+            hidden_routed,
+            y_shared,
+            y_routed,
+            gate_up_tile_ready,
+            hidden_row_block_ready,
+            x_routed_ready,
+            y_routed_ready,
+            y_routed_done,
+            intermediate_size,
+            num_local_experts,
+            topk,
+            num_local_tokens,
+            schedule_capacity,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            swiglu_limit,
+            stream,
+            routed_gate_weights_sc,
+            routed_up_weights_sc,
+            routed_down_weights_sc,
+            x_routed_sc,
+            x_routed_t,
+            x_routed_sc_t,
+            (gate_routed_bf16, up_routed_bf16),
+            hidden_routed_sc,
+            hidden_routed_t,
+            hidden_routed_sc_t,
+            up_row_offset,
+            routed_storage_tables,
+            routed_descriptors,
+            situ_beta1,
+            situ_beta2,
+            build_descriptors,
+        )
 
-    def _launch(self, x_peer_table, combine_peer_table, schedule_peer_rank, schedule_peer_token_idx,
-                num_tokens, tokens_per_expert, x_shared, x_routed,
-                shared_gate_weights, routed_gate_weights, shared_up_weights, routed_up_weights,
-                shared_down_weights, routed_down_weights, gate_shared, up_shared,
-                hidden_shared, hidden_routed, y_shared, y_routed,
-                gate_up_tile_ready, hidden_row_block_ready, x_routed_ready, y_routed_ready, y_routed_done,
-                intermediate_size, num_local_experts, topk, num_local_tokens, schedule_capacity,
-                macrobatch_size, minibatch_size, num_comm_sms, swiglu_limit, stream,
-                routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-                x_routed_sc, x_routed_t, x_routed_sc_t, gate_up_context,
-                hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t,
-                up_row_offset, routed_storage_tables, routed_descriptors, situ_beta1, situ_beta2,
-                build_descriptors):
+    def _launch(
+        self,
+        x_peer_table,
+        combine_peer_table,
+        schedule_peer_rank,
+        schedule_peer_token_idx,
+        num_tokens,
+        tokens_per_expert,
+        x_shared,
+        x_routed,
+        shared_gate_weights,
+        routed_gate_weights,
+        shared_up_weights,
+        routed_up_weights,
+        shared_down_weights,
+        routed_down_weights,
+        gate_shared,
+        up_shared,
+        hidden_shared,
+        hidden_routed,
+        y_shared,
+        y_routed,
+        gate_up_tile_ready,
+        hidden_row_block_ready,
+        x_routed_ready,
+        y_routed_ready,
+        y_routed_done,
+        intermediate_size,
+        num_local_experts,
+        topk,
+        num_local_tokens,
+        schedule_capacity,
+        macrobatch_size,
+        minibatch_size,
+        num_comm_sms,
+        swiglu_limit,
+        stream,
+        routed_gate_weights_sc,
+        routed_up_weights_sc,
+        routed_down_weights_sc,
+        x_routed_sc,
+        x_routed_t,
+        x_routed_sc_t,
+        gate_up_context,
+        hidden_routed_sc,
+        hidden_routed_t,
+        hidden_routed_sc_t,
+        up_row_offset,
+        routed_storage_tables,
+        routed_descriptors,
+        situ_beta1,
+        situ_beta2,
+        build_descriptors,
+    ):
         """Host half of ``__call__`` (traced inside it); the last thirteen parameters are the routed-MXFP8
         extras (scale inputs, the e4m3 / scale outputs, the Gate / Up context: ``gate_up_context`` is
         ``(gate_bf16, up_bf16)``, or ``(gate_e4m3, gate_scales, up_e4m3, up_scales)`` in the
@@ -1554,10 +2071,13 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         routed.configure(x_routed, routed_gate_weights_0, y_routed)
         # Both precisions share one accumulator stage, 256 TMEM columns for it and one A/B ring
         # with one transaction count (16 KiB K tiles each).
-        if (collective.num_acc_stage != 1 or collective.num_tmem_alloc_cols != 256 or routed.num_acc_stage != 1
-                or routed.num_tma_load_bytes != collective.num_tma_load_bytes):
-            raise RuntimeError("the BF16 and MXFP8 GEMM collectives must agree on the accumulator stage, "
-                               "the TMEM columns and the A/B transaction bytes")
+        if (
+            collective.num_acc_stage != 1
+            or collective.num_tmem_alloc_cols != 256
+            or routed.num_acc_stage != 1
+            or routed.num_tma_load_bytes != collective.num_tma_load_bytes
+        ):
+            raise RuntimeError("the BF16 and MXFP8 GEMM collectives must agree on the accumulator stage, " "the TMEM columns and the A/B transaction bytes")
         # The kernel reads num_local_tokens as the shared expert's rows alone: its task counts and
         # the routed counters' offset past the shared row blocks.  A routed-only layer has none.
         if cutlass.const_expr(not self.has_shared):
@@ -1569,74 +2089,107 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         if cutlass.const_expr(self.shared_fc1_only):
             # The routed tensors are placeholders: I is the shared Gate weight's rows.
             intermediate_size = Int32(shared_gate_weights.shape[0])
-        shared_tasks = 2 * (num_local_tokens // 256) * ((intermediate_size + 255) // 256) + (
-            (num_local_tokens // 128) * (intermediate_size // 128) + 5) // 6 + (
-            num_local_tokens // 256) * ((shared_hidden_size + 255) // 256)
+        shared_tasks = (
+            2 * (num_local_tokens // 256) * ((intermediate_size + 255) // 256)
+            + ((num_local_tokens // 128) * (intermediate_size // 128) + 5) // 6
+            + (num_local_tokens // 256) * ((shared_hidden_size + 255) // 256)
+        )
         # The routed group: fused FC1 (256 rows x 128 Hidden columns) and Down; no SwiGLU tasks.
-        minibatch_tasks = (minibatch_size // 256) * (intermediate_size // FC1_TILE_COLUMNS) + (
-            minibatch_size // 256) * ((routed_hidden_size + 255) // 256)
+        minibatch_tasks = (minibatch_size // 256) * (intermediate_size // FC1_TILE_COLUMNS) + (minibatch_size // 256) * ((routed_hidden_size + 255) // 256)
         comm_clusters = num_comm_sms // 2
-        capacity_clusters = comm_clusters + shared_tasks + (
-            (schedule_capacity + minibatch_size - 1) // minibatch_size) * minibatch_tasks
+        capacity_clusters = comm_clusters + shared_tasks + ((schedule_capacity + minibatch_size - 1) // minibatch_size) * minibatch_tasks
         if cutlass.const_expr(self.shared_fc1_only):
             # The task table ends after the shared SwiGLU tasks (as _task_counts counts it on the device) and the
             # grid is exactly those clusters: no communication cluster (the kernel's count is 0 too), no shared
             # Down, no routed minibatch.  The host passes a routed token count of zero, so the kernel's true
             # cluster count is the grid: every cluster decodes a shared Gate, Up or SwiGLU task and the CLC
             # scheduler runs dry without a capacity tail to drain.
-            shared_tasks = 2 * (num_local_tokens // 256) * ((intermediate_size + 255) // 256) + (
-                (num_local_tokens // 128) * (intermediate_size // 128) + 5) // 6
+            shared_tasks = (
+                2 * (num_local_tokens // 256) * ((intermediate_size + 255) // 256) + ((num_local_tokens // 128) * (intermediate_size // 128) + 5) // 6
+            )
             capacity_clusters = shared_tasks
         a_layout = cute.slice_(collective.a_smem_layout_staged, (None, None, None, 0))
         b_layout = cute.slice_(collective.b_smem_layout_staged, (None, None, None, 0))
         routed_a_layout = cute.slice_(routed.a_smem_layout_staged, (None, None, None, 0))
         routed_b_layout = cute.slice_(routed.b_smem_layout_staged, (None, None, None, 0))
-        a_pairs = [cute.nvgpu.make_tiled_tma_atom_A(
-            cpasync.CopyBulkTensorTileG2SOp(collective.cta_group), tensor, a_layout,
-            collective.mma_tiler, collective.tiled_mma, collective.cluster_layout_vmnk.shape)
+        a_pairs = [
+            cute.nvgpu.make_tiled_tma_atom_A(
+                cpasync.CopyBulkTensorTileG2SOp(collective.cta_group),
+                tensor,
+                a_layout,
+                collective.mma_tiler,
+                collective.tiled_mma,
+                collective.cluster_layout_vmnk.shape,
+            )
             for tensor in (
                 *((x_shared,) if self.has_shared else ()),
                 *((hidden_shared,) if (self.has_shared and not self.shared_fc1_only) else ()),
-            )] + [cute.nvgpu.make_tiled_tma_atom_A(
-            cpasync.CopyBulkTensorTileG2SOp(routed.cta_group), tensor, routed_a_layout,
-            routed.mma_tiler, routed.tiled_mma, routed.cluster_layout_vmnk.shape)
-            for tensor in (() if self.shared_fc1_only else (x_routed, hidden_routed))]
-        b_pairs = [cute.nvgpu.make_tiled_tma_atom_B(
-            cpasync.CopyBulkTensorTileG2SOp(collective.cta_group), tensor, b_layout,
-            collective.mma_tiler, collective.tiled_mma, collective.cluster_layout_vmnk.shape)
+            )
+        ] + [
+            cute.nvgpu.make_tiled_tma_atom_A(
+                cpasync.CopyBulkTensorTileG2SOp(routed.cta_group), tensor, routed_a_layout, routed.mma_tiler, routed.tiled_mma, routed.cluster_layout_vmnk.shape
+            )
+            for tensor in (() if self.shared_fc1_only else (x_routed, hidden_routed))
+        ]
+        b_pairs = [
+            cute.nvgpu.make_tiled_tma_atom_B(
+                cpasync.CopyBulkTensorTileG2SOp(collective.cta_group),
+                tensor,
+                b_layout,
+                collective.mma_tiler,
+                collective.tiled_mma,
+                collective.cluster_layout_vmnk.shape,
+            )
             for tensor in (
                 *((shared_gate_weights, shared_up_weights) if self.has_shared else ()),
                 *((shared_down_weights,) if (self.has_shared and not self.shared_fc1_only) else ()),
-            )] + [cute.nvgpu.make_tiled_tma_atom_B(
-            cpasync.CopyBulkTensorTileG2SOp(routed.cta_group), tensor, routed_b_layout,
-            routed.mma_tiler, routed.tiled_mma, routed.cluster_layout_vmnk.shape)
-            for tensor in (() if self.shared_fc1_only else (routed_gate_weights, routed_up_weights, routed_down_weights))]
-        d_pairs = [collective._make_tma_epi_atoms_and_tensors(
-            tensor, collective.epi_smem_layout_staged, collective.epi_tile, op_type="store")
+            )
+        ] + [
+            cute.nvgpu.make_tiled_tma_atom_B(
+                cpasync.CopyBulkTensorTileG2SOp(routed.cta_group), tensor, routed_b_layout, routed.mma_tiler, routed.tiled_mma, routed.cluster_layout_vmnk.shape
+            )
+            for tensor in (() if self.shared_fc1_only else (routed_gate_weights, routed_up_weights, routed_down_weights))
+        ]
+        d_pairs = [
+            collective._make_tma_epi_atoms_and_tensors(tensor, collective.epi_smem_layout_staged, collective.epi_tile, op_type="store")
             for tensor in (
                 *((gate_shared, up_shared) if self.has_shared else ()),
                 *((y_shared,) if (self.has_shared and not self.shared_fc1_only) else ()),
                 *((y_routed,) if not self.shared_fc1_only else ()),
-            )]
+            )
+        ]
         swiglu_layout = utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (128, 128), 3)
         swiglu_tile_layout = cute.select(swiglu_layout, mode=[0, 1])
         # The shared expert's SwiGLU task: its BF16 Gate / Up loads and Hidden store.
-        swiglu_load_pairs = [cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(), tensor, swiglu_tile_layout, (128, 128))
-            for tensor in ((gate_shared, up_shared) if self.has_shared else ())]
-        swiglu_store_pairs = [cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileS2GOp(), hidden_shared, swiglu_tile_layout, (128, 128))
-            for _ in ((0,) if self.has_shared else ())]
+        swiglu_load_pairs = [
+            cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), tensor, swiglu_tile_layout, (128, 128))
+            for tensor in ((gate_shared, up_shared) if self.has_shared else ())
+        ]
+        swiglu_store_pairs = [
+            cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), hidden_shared, swiglu_tile_layout, (128, 128))
+            for _ in ((0,) if self.has_shared else ())
+        ]
         if cutlass.const_expr(self.shared_fc1_only):
             mxfp8_atoms, mxfp8_tensors = [], []
         else:
             mxfp8_atoms, mxfp8_tensors = self._mxfp8_atoms(
-                x_routed, hidden_routed, routed_gate_weights, routed_up_weights, routed_down_weights,
-                routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-                x_routed_sc, x_routed_t, x_routed_sc_t, *gate_up_context,
-                hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t)
-        scheduler_params = utils.ClcDynamicPersistentTileSchedulerParams(
-            (capacity_clusters * 2, 1, 1), CLUSTER_SHAPE)
+                x_routed,
+                hidden_routed,
+                routed_gate_weights,
+                routed_up_weights,
+                routed_down_weights,
+                routed_gate_weights_sc,
+                routed_up_weights_sc,
+                routed_down_weights_sc,
+                x_routed_sc,
+                x_routed_t,
+                x_routed_sc_t,
+                *gate_up_context,
+                hidden_routed_sc,
+                hidden_routed_t,
+                hidden_routed_sc_t,
+            )
+        scheduler_params = utils.ClcDynamicPersistentTileSchedulerParams((capacity_clusters * 2, 1, 1), CLUSTER_SHAPE)
         # The kernel takes the split and SiTU arguments only in those variants: None is a compile-time
         # constant, not a kernel parameter, so every other variant's kernel is the one without the feature.
         descriptors = None
@@ -1652,41 +2205,108 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             # SFB atoms, which is the order of the address table's rows.
             routed_b_base = 3 if self.has_shared else 0
             descriptors = cute.make_ptr(
-                cutlass.Uint8, routed_descriptors.iterator.toint(), cute.AddressSpace.gmem,
-                assumed_align=routed_descriptors_pkg.BYTES_PER_DESCRIPTOR)
+                cutlass.Uint8, routed_descriptors.iterator.toint(), cute.AddressSpace.gmem, assumed_align=routed_descriptors_pkg.BYTES_PER_DESCRIPTOR
+            )
             # _launch is not rewritten by the DSL: the runtime branch has to be built explicitly.
             routed_descriptors_pkg.build_routed_descriptors_if(
                 build_descriptors,
-                (b_pairs[routed_b_base + 0][0], b_pairs[routed_b_base + 1][0], b_pairs[routed_b_base + 2][0],
-                 mxfp8_atoms[_Mx.SFB_GATE], mxfp8_atoms[_Mx.SFB_UP], mxfp8_atoms[_Mx.SFB_DOWN]),
-                routed_storage_tables, descriptors,
-                Int32(cute.size(routed_storage_tables.shape[1])), stream)
-        self.kernel(collective.tiled_mma,
-            [p[0] for p in a_pairs], [p[1] for p in a_pairs],
-            [p[0] for p in b_pairs], [p[1] for p in b_pairs],
-            [p[0] for p in d_pairs], [p[1] for p in d_pairs],
-            [p[0] for p in swiglu_load_pairs], [p[1] for p in swiglu_load_pairs],
-            [p[0] for p in swiglu_store_pairs], [p[1] for p in swiglu_store_pairs],
-            collective.a_smem_layout_staged, collective.b_smem_layout_staged,
-            collective.epi_smem_layout_staged, collective.epi_tile, swiglu_layout,
-            scheduler_params, collective.cluster_layout_vmnk, x_peer_table, combine_peer_table, schedule_peer_rank,
-            schedule_peer_token_idx, num_tokens, tokens_per_expert, x_routed, y_routed,
-            gate_up_tile_ready, hidden_row_block_ready, x_routed_ready, y_routed_ready, y_routed_done,
-            shared_hidden_size, intermediate_size, num_local_experts, topk,
-            num_local_tokens, macrobatch_size, minibatch_size, num_comm_sms,
-            shared_tasks, minibatch_tasks, swiglu_limit,
-            routed.tiled_mma, routed.tiled_mma_sfb, routed.cluster_layout_sfb_vmnk,
-            routed.a_smem_layout_staged, routed.b_smem_layout_staged,
-            routed.sfa_smem_layout_staged, routed.sfb_smem_layout_staged,
-            mxfp8_atoms, mxfp8_tensors, up_row_offset, descriptors, kernel_situ_beta1,
-            kernel_situ_beta2).launch(
-                grid=(capacity_clusters * 2, 1, 1), block=(256, 1, 1), cluster=CLUSTER_SHAPE,
-                smem=_SharedStorageMxfp8.size_in_bytes(), stream=stream, min_blocks_per_mp=1)
+                (
+                    b_pairs[routed_b_base + 0][0],
+                    b_pairs[routed_b_base + 1][0],
+                    b_pairs[routed_b_base + 2][0],
+                    mxfp8_atoms[_Mx.SFB_GATE],
+                    mxfp8_atoms[_Mx.SFB_UP],
+                    mxfp8_atoms[_Mx.SFB_DOWN],
+                ),
+                routed_storage_tables,
+                descriptors,
+                Int32(cute.size(routed_storage_tables.shape[1])),
+                stream,
+            )
+        self.kernel(
+            collective.tiled_mma,
+            [p[0] for p in a_pairs],
+            [p[1] for p in a_pairs],
+            [p[0] for p in b_pairs],
+            [p[1] for p in b_pairs],
+            [p[0] for p in d_pairs],
+            [p[1] for p in d_pairs],
+            [p[0] for p in swiglu_load_pairs],
+            [p[1] for p in swiglu_load_pairs],
+            [p[0] for p in swiglu_store_pairs],
+            [p[1] for p in swiglu_store_pairs],
+            collective.a_smem_layout_staged,
+            collective.b_smem_layout_staged,
+            collective.epi_smem_layout_staged,
+            collective.epi_tile,
+            swiglu_layout,
+            scheduler_params,
+            collective.cluster_layout_vmnk,
+            x_peer_table,
+            combine_peer_table,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            num_tokens,
+            tokens_per_expert,
+            x_routed,
+            y_routed,
+            gate_up_tile_ready,
+            hidden_row_block_ready,
+            x_routed_ready,
+            y_routed_ready,
+            y_routed_done,
+            shared_hidden_size,
+            intermediate_size,
+            num_local_experts,
+            topk,
+            num_local_tokens,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            shared_tasks,
+            minibatch_tasks,
+            swiglu_limit,
+            routed.tiled_mma,
+            routed.tiled_mma_sfb,
+            routed.cluster_layout_sfb_vmnk,
+            routed.a_smem_layout_staged,
+            routed.b_smem_layout_staged,
+            routed.sfa_smem_layout_staged,
+            routed.sfb_smem_layout_staged,
+            mxfp8_atoms,
+            mxfp8_tensors,
+            up_row_offset,
+            descriptors,
+            kernel_situ_beta1,
+            kernel_situ_beta2,
+        ).launch(
+            grid=(capacity_clusters * 2, 1, 1),
+            block=(256, 1, 1),
+            cluster=CLUSTER_SHAPE,
+            smem=_SharedStorageMxfp8.size_in_bytes(),
+            stream=stream,
+            min_blocks_per_mp=1,
+        )
 
-    def _mxfp8_atoms(self, x_routed, hidden_routed, routed_gate_weights, routed_up_weights, routed_down_weights,
-                     routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-                     x_routed_sc, x_routed_t, x_routed_sc_t, gate_routed_bf16, up_routed_bf16,
-                     hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t):
+    def _mxfp8_atoms(
+        self,
+        x_routed,
+        hidden_routed,
+        routed_gate_weights,
+        routed_up_weights,
+        routed_down_weights,
+        routed_gate_weights_sc,
+        routed_up_weights_sc,
+        routed_down_weights_sc,
+        x_routed_sc,
+        x_routed_t,
+        x_routed_sc_t,
+        gate_routed_bf16,
+        up_routed_bf16,
+        hidden_routed_sc,
+        hidden_routed_t,
+        hidden_routed_sc_t,
+    ):
         """The ``_Mx`` lists: scale-load atoms over the scale tiles, e4m3 and BF16 context tile-store
         atoms, then the scale outputs (tensors only)."""
         m = self.mxfp8_collective
@@ -1697,30 +2317,40 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
 
         def sfa_pair(scales, operand):
             return cute.nvgpu.make_tiled_tma_atom_A(
-                sfa_op, mxgemm.scale_operand(scales, operand.shape), sfa_layout, m.mma_tiler, m.tiled_mma,
-                m.cluster_layout_vmnk.shape, internal_type=cutlass.Int16)
+                sfa_op,
+                mxgemm.scale_operand(scales, operand.shape),
+                sfa_layout,
+                m.mma_tiler,
+                m.tiled_mma,
+                m.cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
         def sfb_pair(scales, operand):
             return cute.nvgpu.make_tiled_tma_atom_B(
-                sfb_op, mxgemm.scale_operand(scales, operand.shape), sfb_layout,
-                m.mma_tiler_sfb, m.tiled_mma_sfb,
-                m.cluster_layout_sfb_vmnk.shape, internal_type=cutlass.Int16)
+                sfb_op,
+                mxgemm.scale_operand(scales, operand.shape),
+                sfb_layout,
+                m.mma_tiler_sfb,
+                m.tiled_mma_sfb,
+                m.cluster_layout_sfb_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
         def store_pair(tensor, columns, rows=QUANT_TILE):
             return cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), tensor,
-                cute.make_layout((rows, columns), stride=(columns, 1)), (rows, columns))
+                cpasync.CopyBulkTensorTileS2GOp(), tensor, cute.make_layout((rows, columns), stride=(columns, 1)), (rows, columns)
+            )
 
         def store_pair_transposed(tensor):
             # The fused epilogue's transposed Hidden: 32 rows x 128 B under the 128 B swizzle.
             return cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.hidden_t_smem_layout(),
-                (mxgemm.HIDDEN_T_TILE_ROWS, QUANT_TILE))
+                cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.hidden_t_smem_layout(), (mxgemm.HIDDEN_T_TILE_ROWS, QUANT_TILE)
+            )
 
         def store_pair_context(tensor):
             # The fused epilogue's BF16 Gate / Up context: 128 rows x 32 columns under the 64 B swizzle.
-            return cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.context_smem_layout(), (QUANT_TILE, gemm.EPILOGUE_N))
+            return cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.context_smem_layout(), (QUANT_TILE, gemm.EPILOGUE_N))
 
         pairs = [
             sfa_pair(x_routed_sc, x_routed),
@@ -1739,32 +2369,60 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         return [p[0] for p in pairs], tensors
 
     @cute.kernel
-    def kernel(self, tiled_mma: cute.TiledMma,
-        a_atoms: list[cute.CopyAtom], a_tensors: list[cute.Tensor],
-        b_atoms: list[cute.CopyAtom], b_tensors: list[cute.Tensor],
-        d_atoms: list[cute.CopyAtom], d_tensors: list[cute.Tensor],
-        swiglu_load_atoms: list[cute.CopyAtom], swiglu_load_tensors: list[cute.Tensor],
-        swiglu_store_atoms: list[cute.CopyAtom], swiglu_store_tensors: list[cute.Tensor],
-        a_layout: cute.ComposedLayout, b_layout: cute.ComposedLayout,
-        d_layout: cute.ComposedLayout, epi_tile: cute.Tile, swiglu_layout: cute.ComposedLayout,
+    def kernel(
+        self,
+        tiled_mma: cute.TiledMma,
+        a_atoms: list[cute.CopyAtom],
+        a_tensors: list[cute.Tensor],
+        b_atoms: list[cute.CopyAtom],
+        b_tensors: list[cute.Tensor],
+        d_atoms: list[cute.CopyAtom],
+        d_tensors: list[cute.Tensor],
+        swiglu_load_atoms: list[cute.CopyAtom],
+        swiglu_load_tensors: list[cute.Tensor],
+        swiglu_store_atoms: list[cute.CopyAtom],
+        swiglu_store_tensors: list[cute.Tensor],
+        a_layout: cute.ComposedLayout,
+        b_layout: cute.ComposedLayout,
+        d_layout: cute.ComposedLayout,
+        epi_tile: cute.Tile,
+        swiglu_layout: cute.ComposedLayout,
         scheduler_params: utils.ClcDynamicPersistentTileSchedulerParams,
         cluster_layout_vmnk: cute.Layout,
-        x_peer_table: cute.Tensor, combine_peer_table: cute.Tensor,
-        schedule_peer_rank: cute.Tensor, schedule_peer_token_idx: cute.Tensor,
-        num_tokens_tensor: cute.Tensor, tokens_per_expert: cute.Tensor,
-        x_routed: cute.Tensor, y_routed: cute.Tensor, gate_up_tile_ready: cute.Tensor,
-        hidden_row_block_ready: cute.Tensor, x_routed_ready: cute.Tensor, y_routed_ready: cute.Tensor,
-        y_routed_done: cute.Tensor, shared_hidden_size: Int32, intermediate_size: Int32, num_local_experts: Int32,
-        topk: Int32, num_local_tokens: Int32, macrobatch_size: Int32,
-        minibatch_size: Int32, num_comm_sms: Int32,
-        shared_tasks: Int32, minibatch_tasks: Int32,
+        x_peer_table: cute.Tensor,
+        combine_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens_tensor: cute.Tensor,
+        tokens_per_expert: cute.Tensor,
+        x_routed: cute.Tensor,
+        y_routed: cute.Tensor,
+        gate_up_tile_ready: cute.Tensor,
+        hidden_row_block_ready: cute.Tensor,
+        x_routed_ready: cute.Tensor,
+        y_routed_ready: cute.Tensor,
+        y_routed_done: cute.Tensor,
+        shared_hidden_size: Int32,
+        intermediate_size: Int32,
+        num_local_experts: Int32,
+        topk: Int32,
+        num_local_tokens: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        shared_tasks: Int32,
+        minibatch_tasks: Int32,
         swiglu_limit: Float32,
         # Routed MXFP8: the block-scaled MMAs and layouts, and the ``_Mx`` atom / tensor lists.
-        mxfp8_tiled_mma: cute.TiledMma, mxfp8_tiled_mma_sfb: cute.TiledMma,
+        mxfp8_tiled_mma: cute.TiledMma,
+        mxfp8_tiled_mma_sfb: cute.TiledMma,
         mxfp8_cluster_layout_sfb_vmnk: cute.Layout,
-        mxfp8_a_layout: cute.ComposedLayout, mxfp8_b_layout: cute.ComposedLayout,
-        mxfp8_sfa_layout: cute.Layout, mxfp8_sfb_layout: cute.Layout,
-        mxfp8_atoms: list, mxfp8_tensors: list,
+        mxfp8_a_layout: cute.ComposedLayout,
+        mxfp8_b_layout: cute.ComposedLayout,
+        mxfp8_sfa_layout: cute.Layout,
+        mxfp8_sfb_layout: cute.Layout,
+        mxfp8_atoms: list,
+        mxfp8_tensors: list,
         # Where Up starts in the tensors passed as the routed Up weight and scale: the rows of Gate when Gate and
         # Up are one combined FC1 parameter, 0 when they are separate weights.
         up_row_offset: Int32,
@@ -1774,7 +2432,8 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         # array per operand in the address table's order.  situ_beta1 / situ_beta2 (is_situ): Float32.
         routed_descriptors,
         situ_beta1,
-        situ_beta2):
+        situ_beta2,
+    ):
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
@@ -1785,8 +2444,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         comm_clusters = num_comm_sms // 2
         if cutlass.const_expr(self.shared_fc1_only):
             comm_clusters = Int32(0)  # no communication CTAs: the grid is the shared FC1 tasks' clusters
-        true_clusters = Int32(comm_clusters + shared_tasks) + (
-            _ceil_div_i32(num_tokens, Int32(minibatch_size)) * Int32(minibatch_tasks))
+        true_clusters = Int32(comm_clusters + shared_tasks) + (_ceil_div_i32(num_tokens, Int32(minibatch_size)) * Int32(minibatch_tasks))
         # Both CTAs of a cluster share cluster_idx and the token count (a device value that does not change
         # during the launch), so they take the same branch.  Capacity-only clusters are excluded before any
         # barrier / TMEM / cluster resource operation; the live clusters request CLC items and run the
@@ -1796,22 +2454,19 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             arena = storage.arena.data_ptr().align(min_align=1024)
             # The routed GEMM tasks' expert lookup: the per-CTA row-block table in shared memory, built once
             # here (TaskDecode, a compile-time variant chosen by the host from the local expert count).
-            s_expert_cu_end = cute.make_tensor(storage.expert_cu_end.data_ptr(),
-                                               cute.make_layout(EXPERT_TABLE_CAP))
+            s_expert_cu_end = cute.make_tensor(storage.expert_cu_end.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP))
             expert_stride = Int32(0)
             expert_groups = Int32(0)
             if cutlass.const_expr(not self.shared_fc1_only):
                 if cluster_index >= Int32(comm_clusters):
-                    expert_stride, expert_groups = _build_expert_cu_end(
-                        tokens_per_expert, s_expert_cu_end, self.task_decode, thread)
+                    expert_stride, expert_groups = _build_expert_cu_end(tokens_per_expert, s_expert_cu_end, self.task_decode, thread)
                     if cutlass.const_expr(self.split_weights):
                         # Only warps 6 (SF) and 7 (AB) issue routed TMA loads.
                         if warp >= Int32(6):
                             for operand in cutlass.range_constexpr(6):
                                 routed_descriptors_pkg.acquire_descriptors(
-                                    routed_descriptors_pkg.operand_descriptors(
-                                        routed_descriptors, num_local_experts, operand),
-                                    num_local_experts)
+                                    routed_descriptors_pkg.operand_descriptors(routed_descriptors, num_local_experts, operand), num_local_experts
+                                )
             ab_full = storage.ab_full.data_ptr()
             acc_full = storage.acc_full.ptr
             swiglu_barriers = storage.swiglu_barriers.data_ptr()
@@ -1820,17 +2475,20 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             ab_pipeline = PipelineTmaUmma.create(
                 num_stages=gemm.AB_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread,
-                    self.collective.num_mcast_ctas_a + self.collective.num_mcast_ctas_b - 1),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.collective.num_mcast_ctas_a + self.collective.num_mcast_ctas_b - 1),
                 tx_count=self.collective.num_tma_load_bytes,
-                barrier_storage=ab_full, cta_layout_vmnk=cluster_layout_vmnk, defer_sync=True)
+                barrier_storage=ab_full,
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
             acc_pipeline = PipelineUmmaAsync.create(
                 num_stages=gemm.ACC_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread, len(self.collective.epilog_warp_id) * CLUSTER_SIZE),
-                barrier_storage=acc_full, cta_layout_vmnk=cluster_layout_vmnk, defer_sync=True)
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, len(self.collective.epilog_warp_id) * CLUSTER_SIZE),
+                barrier_storage=acc_full,
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            )
             # The routed MXFP8 scales' own ring: 3072 B per stage onto CTA 0 (SFA x2, SFB halves x2
             # multicast).
             sf_pipeline = None
@@ -1840,8 +2498,10 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                     producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                     consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                     tx_count=self.mxfp8_collective.num_sf_load_bytes,
-                    barrier_storage=storage.sf_full.data_ptr(), cta_layout_vmnk=cluster_layout_vmnk,
-                    defer_sync=True)
+                    barrier_storage=storage.sf_full.data_ptr(),
+                    cta_layout_vmnk=cluster_layout_vmnk,
+                    defer_sync=True,
+                )
             is_leader_cta = cta_rank == Int32(0)
             if cutlass.const_expr(self.has_shared):
                 if thread == Int32(0):
@@ -1850,20 +2510,30 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             # CLC owns a different response/empty pair from the GEMM operand ring.
             clc_layout = cute.make_layout((1, 2, 1, 1))
             clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=storage.clc_mbarriers.data_ptr(), num_stages=1,
+                barrier_storage=storage.clc_mbarriers.data_ptr(),
+                num_stages=1,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 16),
-                tx_count=16, cta_layout_vmnk=clc_layout, defer_sync=True)
+                tx_count=16,
+                cta_layout_vmnk=clc_layout,
+                defer_sync=True,
+            )
             drain_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=storage.clc_drain_mbarriers.data_ptr(), num_stages=8,
+                barrier_storage=storage.clc_drain_mbarriers.data_ptr(),
+                num_stages=8,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 2),
-                tx_count=16, cta_layout_vmnk=clc_layout, defer_sync=True)
+                tx_count=16,
+                cta_layout_vmnk=clc_layout,
+                defer_sync=True,
+            )
             tmem = utils.TmemAllocator(
                 storage.tmem_address.ptr,
                 barrier_for_retrieve=pipeline.NamedBarrier(barrier_id=mxgemm.TMEM_ALLOC_BARRIER_ID, num_threads=256),
                 allocator_warp_id=0,
-                is_two_cta=True, two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc.ptr)
+                is_two_cta=True,
+                two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc.ptr,
+            )
             # All 512 TMEM columns: the accumulator, then the scale slots.
             tmem.allocate(mxgemm.MXFP8_TMEM_COLUMNS)
             # The aligned barrier of wait_for_alloc() is valid here: all 256 threads of the CTA reach this
@@ -1875,11 +2545,27 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             stream_barriers = storage.stream_mbarriers.data_ptr()  # taken outside the if: a plain pointer value
             if cutlass.const_expr(not self.shared_fc1_only):
                 if cluster_index < Int32(comm_clusters):
-                    self._run_comm_prefix(x_peer_table, combine_peer_table, schedule_peer_rank,
-                        schedule_peer_token_idx, num_tokens_tensor, y_routed, x_routed_ready,
-                        y_routed_ready, y_routed_done, stream_barriers, arena,
-                        cluster_index, cta_rank, routed_hidden_size, topk, macrobatch_size, minibatch_size, num_comm_sms,
-                        [x_routed, mxfp8_tensors[_Mx.X_T_ROWS], mxfp8_tensors[_Mx.X_SC], mxfp8_tensors[_Mx.X_SC_T]])
+                    self._run_comm_prefix(
+                        x_peer_table,
+                        combine_peer_table,
+                        schedule_peer_rank,
+                        schedule_peer_token_idx,
+                        num_tokens_tensor,
+                        y_routed,
+                        x_routed_ready,
+                        y_routed_ready,
+                        y_routed_done,
+                        stream_barriers,
+                        arena,
+                        cluster_index,
+                        cta_rank,
+                        routed_hidden_size,
+                        topk,
+                        macrobatch_size,
+                        minibatch_size,
+                        num_comm_sms,
+                        [x_routed, mxfp8_tensors[_Mx.X_T_ROWS], mxfp8_tensors[_Mx.X_SC], mxfp8_tensors[_Mx.X_SC_T]],
+                    )
 
             sA = sB = tCrA = tCrB = acc_tensor = None
             if cutlass.const_expr(self.has_shared):
@@ -1887,25 +2573,20 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 sB = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES, b_layout.inner, dtype=BFloat16), b_layout.outer)
                 tCrA = tiled_mma.make_fragment_A(sA)
                 tCrB = tiled_mma.make_fragment_B(sB)
-                fake = tiled_mma.make_fragment_C(cute.append(
-                    tiled_mma.partition_shape_C(self.collective.mma_tiler[:2]), 1))
+                fake = tiled_mma.make_fragment_C(cute.append(tiled_mma.partition_shape_C(self.collective.mma_tiler[:2]), 1))
                 acc_tensor = cute.make_tensor(acc_ptr, fake.layout)[None, None, None, 0]
             d_offset = mxgemm.MXFP8_D_OFFSET
-            sD = cute.make_tensor(cute.recast_ptr(arena + d_offset,
-                                 d_layout.inner, dtype=BFloat16), d_layout.outer)
+            sD = cute.make_tensor(cute.recast_ptr(arena + d_offset, d_layout.inner, dtype=BFloat16), d_layout.outer)
             # Routed MXFP8: e4m3 views of the same A/B ring and the scale ring (TMA destinations).
             sA_fp8 = sB_fp8 = sSFA = sSFB = None
             if cutlass.const_expr(not self.shared_fc1_only):
-                sA_fp8 = cute.make_tensor(cute.recast_ptr(arena, mxfp8_a_layout.inner, dtype=Float8E4M3FN),
-                                          mxfp8_a_layout.outer)
-                sB_fp8 = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES, mxfp8_b_layout.inner,
-                                                          dtype=Float8E4M3FN), mxfp8_b_layout.outer)
-                sSFA = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES, dtype=Float8E8M0FNU),
-                                        mxfp8_sfa_layout)
-                sSFB = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES + mxgemm.SFA_BYTES,
-                                                        dtype=Float8E8M0FNU), mxfp8_sfb_layout)
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(scheduler_params,
-                cute.arch.block_idx(), cute.arch.grid_dim(), storage.clc_response.data_ptr())
+                sA_fp8 = cute.make_tensor(cute.recast_ptr(arena, mxfp8_a_layout.inner, dtype=Float8E4M3FN), mxfp8_a_layout.outer)
+                sB_fp8 = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES, mxfp8_b_layout.inner, dtype=Float8E4M3FN), mxfp8_b_layout.outer)
+                sSFA = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES, dtype=Float8E8M0FNU), mxfp8_sfa_layout)
+                sSFB = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES + mxgemm.SFA_BYTES, dtype=Float8E8M0FNU), mxfp8_sfb_layout)
+            scheduler = utils.ClcDynamicPersistentTileScheduler.create(
+                scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), storage.clc_response.data_ptr()
+            )
             work = scheduler.initial_work_tile_info()
             producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
             consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
@@ -1930,15 +2611,22 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             routed_d_down = (2 if self.shared_fc1_only else 3) if self.has_shared else 0
             # The task-table constants, once per CTA; the decode itself then costs two runtime divisions
             # per task.
-            (tc_shared_gate, tc_shared_swiglu, tc_shared_total, tc_mini_gate_up, tc_mini_total,
-             tc_macro_minis, tc_num_macros, tc_last_minis) = self._task_counts(
-                num_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_tokens,
-                macrobatch_size, minibatch_size)
+            tc_shared_gate, tc_shared_swiglu, tc_shared_total, tc_mini_gate_up, tc_mini_total, tc_macro_minis, tc_num_macros, tc_last_minis = self._task_counts(
+                num_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_tokens, macrobatch_size, minibatch_size
+            )
             d_stages = arena + d_offset
             while active != Int32(0):
                 kind, task, macro, mini = self._decode_task_hoisted(
-                    logical_cluster - Int32(comm_clusters), tc_shared_gate, tc_shared_swiglu, tc_shared_total,
-                    tc_mini_gate_up, tc_mini_total, tc_macro_minis, tc_num_macros, tc_last_minis)
+                    logical_cluster - Int32(comm_clusters),
+                    tc_shared_gate,
+                    tc_shared_swiglu,
+                    tc_shared_total,
+                    tc_mini_gate_up,
+                    tc_mini_total,
+                    tc_macro_minis,
+                    tc_num_macros,
+                    tc_last_minis,
+                )
                 # Only CTA0/W5 requests the next CLC item, before current task work.
                 if warp == Int32(5) and cta_rank == Int32(0):
                     clc_pipeline.producer_acquire(producer_state)
@@ -1948,16 +2636,44 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 if cutlass.const_expr(self.has_shared):
                     if kind == Int32(SHARED_SWIGLU):
                         is_swiglu_task = Int32(1)
-                        swiglu_phases = self._run_swiglu(task, cta_rank,
-                            swiglu_load_atoms, swiglu_load_tensors, swiglu_store_atoms, swiglu_store_tensors,
-                            swiglu_layout, arena, swiglu_barriers, swiglu_phases,
-                            gate_up_tile_ready, hidden_row_block_ready, intermediate_size, num_local_tokens, num_tokens,
-                            macrobatch_size, swiglu_limit, situ_beta1, situ_beta2)
+                        swiglu_phases = self._run_swiglu(
+                            task,
+                            cta_rank,
+                            swiglu_load_atoms,
+                            swiglu_load_tensors,
+                            swiglu_store_atoms,
+                            swiglu_store_tensors,
+                            swiglu_layout,
+                            arena,
+                            swiglu_barriers,
+                            swiglu_phases,
+                            gate_up_tile_ready,
+                            hidden_row_block_ready,
+                            intermediate_size,
+                            num_local_tokens,
+                            num_tokens,
+                            macrobatch_size,
+                            swiglu_limit,
+                            situ_beta1,
+                            situ_beta2,
+                        )
                 if is_swiglu_task == Int32(0):
                     row, column, expert = self._decode_gemm_task(
-                        kind, task, macro, mini, tokens_per_expert, s_expert_cu_end, expert_stride,
-                        expert_groups, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_tokens,
-                        macrobatch_size, minibatch_size)
+                        kind,
+                        task,
+                        macro,
+                        mini,
+                        tokens_per_expert,
+                        s_expert_cu_end,
+                        expert_stride,
+                        expert_groups,
+                        shared_hidden_size,
+                        routed_hidden_size,
+                        intermediate_size,
+                        num_local_tokens,
+                        macrobatch_size,
+                        minibatch_size,
+                    )
                     k_tiles = Int32(0)
                     if cutlass.const_expr(self.shared_fc1_only):
                         k_tiles = shared_hidden_size // Int32(64)
@@ -1977,135 +2693,355 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                         if warp == Int32(7):
                             if cutlass.const_expr(not self.shared_fc1_only):
                                 if kind == Int32(ROUTED_DOWN):
-                                    ready_row = (Int32(num_local_tokens // 256)
-                                                 + macro * Int32(macrobatch_size // 256) + row)
+                                    ready_row = Int32(num_local_tokens // 256) + macro * Int32(macrobatch_size // 256) + row
                                     with cute.arch.elect_one():
-                                        _counter_wait_gpu(hidden_row_block_ready, ready_row,
-                                                          Int32(2) * (intermediate_size // Int32(128)))
+                                        _counter_wait_gpu(hidden_row_block_ready, ready_row, Int32(2) * (intermediate_size // Int32(128)))
                                 elif kind == Int32(ROUTED_GATE_UP):
                                     generation = macro * Int32(macrobatch_size // minibatch_size) + mini
-                                    mini_rows = cutlass.min(Int32(minibatch_size),
-                                                            num_tokens - generation * Int32(minibatch_size))
+                                    mini_rows = cutlass.min(Int32(minibatch_size), num_tokens - generation * Int32(minibatch_size))
                                     # One x_routed_ready arrival per quantized stream block of the minibatch.
-                                    required = (_ceil_div_i32(mini_rows, Int32(STREAM_ROWS))
-                                                * _ceil_div_i32(routed_hidden_size, Int32(STREAM_COLUMNS)))
+                                    required = _ceil_div_i32(mini_rows, Int32(STREAM_ROWS)) * _ceil_div_i32(routed_hidden_size, Int32(STREAM_COLUMNS))
                                     with cute.arch.elect_one():
                                         _counter_wait_gpu(x_routed_ready, generation, required)
                                 elif cutlass.const_expr(self.has_shared):
                                     if kind == Int32(SHARED_DOWN):
                                         with cute.arch.elect_one():
-                                            _counter_wait_gpu(hidden_row_block_ready, row,
-                                                              Int32(2) * (intermediate_size // Int32(128)))
+                                            _counter_wait_gpu(hidden_row_block_ready, row, Int32(2) * (intermediate_size // Int32(128)))
                                 cute.arch.sync_warp()
                             if cutlass.const_expr(not self.shared_fc1_only):
                                 if kind == Int32(ROUTED_GATE_UP):
                                     # Fused FC1: CTA 0 loads the Gate weights, CTA 1 the Up weights.
                                     if cta_rank == Int32(0):
-                                        b_view, b_desc = self._routed_operand(
-                                            b_tensors[routed_b_base + 0], routed_descriptors, num_local_experts, 0, expert)
-                                        ab_producer_state = self._load_gate_up(a_atoms[routed_a_base + 0], a_tensors[routed_a_base + 0],
-                                            b_atoms[routed_b_base + 0], b_view, routed_mma, routed_sA,
-                                            routed_sB, row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state,
-                                            routed_k_tile, b_desc_ptr=b_desc)
+                                        b_view, b_desc = self._routed_operand(b_tensors[routed_b_base + 0], routed_descriptors, num_local_experts, 0, expert)
+                                        ab_producer_state = self._load_gate_up(
+                                            a_atoms[routed_a_base + 0],
+                                            a_tensors[routed_a_base + 0],
+                                            b_atoms[routed_b_base + 0],
+                                            b_view,
+                                            routed_mma,
+                                            routed_sA,
+                                            routed_sB,
+                                            row,
+                                            column,
+                                            cta_rank,
+                                            k_tiles,
+                                            ab_pipeline,
+                                            ab_producer_state,
+                                            routed_k_tile,
+                                            b_desc_ptr=b_desc,
+                                        )
                                     else:
-                                        b_view, b_desc = self._routed_operand(
-                                            b_tensors[routed_b_base + 1], routed_descriptors, num_local_experts, 1, expert)
+                                        b_view, b_desc = self._routed_operand(b_tensors[routed_b_base + 1], routed_descriptors, num_local_experts, 1, expert)
                                         # Up is up_row_offset rows into a combined parameter (0: separate weights).
                                         b_view = cute.domain_offset((up_row_offset, Int32(0)), b_view)
-                                        ab_producer_state = self._load_gate_up(a_atoms[routed_a_base + 0], a_tensors[routed_a_base + 0],
-                                            b_atoms[routed_b_base + 1], b_view, routed_mma, routed_sA,
-                                            routed_sB, row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state,
-                                            routed_k_tile, b_desc_ptr=b_desc)
+                                        ab_producer_state = self._load_gate_up(
+                                            a_atoms[routed_a_base + 0],
+                                            a_tensors[routed_a_base + 0],
+                                            b_atoms[routed_b_base + 1],
+                                            b_view,
+                                            routed_mma,
+                                            routed_sA,
+                                            routed_sB,
+                                            row,
+                                            column,
+                                            cta_rank,
+                                            k_tiles,
+                                            ab_pipeline,
+                                            ab_producer_state,
+                                            routed_k_tile,
+                                            b_desc_ptr=b_desc,
+                                        )
                                 elif kind == Int32(ROUTED_DOWN):
-                                    b_view, b_desc = self._routed_operand(
-                                        b_tensors[routed_b_base + 2], routed_descriptors, num_local_experts, 2, expert)
-                                    ab_producer_state = self._load_gemm(a_atoms[routed_a_base + 1], a_tensors[routed_a_base + 1],
-                                        b_atoms[routed_b_base + 2], b_view, routed_mma, routed_sA, routed_sB,
-                                        row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state,
-                                        routed_k_tile, b_desc_ptr=b_desc)
+                                    b_view, b_desc = self._routed_operand(b_tensors[routed_b_base + 2], routed_descriptors, num_local_experts, 2, expert)
+                                    ab_producer_state = self._load_gemm(
+                                        a_atoms[routed_a_base + 1],
+                                        a_tensors[routed_a_base + 1],
+                                        b_atoms[routed_b_base + 2],
+                                        b_view,
+                                        routed_mma,
+                                        routed_sA,
+                                        routed_sB,
+                                        row,
+                                        column,
+                                        cta_rank,
+                                        k_tiles,
+                                        ab_pipeline,
+                                        ab_producer_state,
+                                        routed_k_tile,
+                                        b_desc_ptr=b_desc,
+                                    )
                             if cutlass.const_expr(self.has_shared):
                                 if kind == Int32(SHARED_GATE):
-                                    ab_producer_state = self._load_gemm(a_atoms[0], a_tensors[0],
-                                        b_atoms[0], b_tensors[0], tiled_mma, sA, sB,
-                                        row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state)
+                                    ab_producer_state = self._load_gemm(
+                                        a_atoms[0],
+                                        a_tensors[0],
+                                        b_atoms[0],
+                                        b_tensors[0],
+                                        tiled_mma,
+                                        sA,
+                                        sB,
+                                        row,
+                                        column,
+                                        cta_rank,
+                                        k_tiles,
+                                        ab_pipeline,
+                                        ab_producer_state,
+                                    )
                                 elif kind == Int32(SHARED_UP):
-                                    ab_producer_state = self._load_gemm(a_atoms[0], a_tensors[0],
-                                        b_atoms[1], b_tensors[1], tiled_mma, sA, sB,
-                                        row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state)
+                                    ab_producer_state = self._load_gemm(
+                                        a_atoms[0],
+                                        a_tensors[0],
+                                        b_atoms[1],
+                                        b_tensors[1],
+                                        tiled_mma,
+                                        sA,
+                                        sB,
+                                        row,
+                                        column,
+                                        cta_rank,
+                                        k_tiles,
+                                        ab_pipeline,
+                                        ab_producer_state,
+                                    )
                                 elif cutlass.const_expr(not self.shared_fc1_only):
                                     if kind == Int32(SHARED_DOWN):
-                                        ab_producer_state = self._load_gemm(a_atoms[1], a_tensors[1],
-                                            b_atoms[2], b_tensors[2], tiled_mma, sA, sB,
-                                            row, column, cta_rank, k_tiles, ab_pipeline, ab_producer_state)
+                                        ab_producer_state = self._load_gemm(
+                                            a_atoms[1],
+                                            a_tensors[1],
+                                            b_atoms[2],
+                                            b_tensors[2],
+                                            tiled_mma,
+                                            sA,
+                                            sB,
+                                            row,
+                                            column,
+                                            cta_rank,
+                                            k_tiles,
+                                            ab_pipeline,
+                                            ab_producer_state,
+                                        )
                         elif warp == Int32(6):
                             # The routed scales, after the same operand-ready wait as the A/B loads.
                             if cutlass.const_expr(not self.shared_fc1_only):
                                 if kind >= Int32(ROUTED_GATE_UP):
                                     sf_producer_state = self._load_routed_scales(
-                                        kind, row, column, expert, cta_rank, macro, mini, num_tokens,
-                                        x_routed_ready, hidden_row_block_ready, routed_hidden_size, intermediate_size,
-                                        num_local_tokens, macrobatch_size, minibatch_size, k_tiles, mxfp8_tiled_mma,
-                                        mxfp8_tiled_mma_sfb, cluster_layout_vmnk, mxfp8_cluster_layout_sfb_vmnk,
-                                        mxfp8_atoms, mxfp8_tensors, sSFA, sSFB, sf_pipeline, sf_producer_state,
-                                        num_local_experts, up_row_offset, routed_descriptors)
+                                        kind,
+                                        row,
+                                        column,
+                                        expert,
+                                        cta_rank,
+                                        macro,
+                                        mini,
+                                        num_tokens,
+                                        x_routed_ready,
+                                        hidden_row_block_ready,
+                                        routed_hidden_size,
+                                        intermediate_size,
+                                        num_local_tokens,
+                                        macrobatch_size,
+                                        minibatch_size,
+                                        k_tiles,
+                                        mxfp8_tiled_mma,
+                                        mxfp8_tiled_mma_sfb,
+                                        cluster_layout_vmnk,
+                                        mxfp8_cluster_layout_sfb_vmnk,
+                                        mxfp8_atoms,
+                                        mxfp8_tensors,
+                                        sSFA,
+                                        sSFB,
+                                        sf_pipeline,
+                                        sf_producer_state,
+                                        num_local_experts,
+                                        up_row_offset,
+                                        routed_descriptors,
+                                    )
                         elif warp == Int32(4) and cta_rank == Int32(0):
                             if cutlass.const_expr(self.shared_fc1_only):
                                 ab_consumer_state, acc_producer_state, mma_op = self.collective.mma(
-                                    ab_pipeline, acc_pipeline, ab_consumer_state, acc_producer_state,
-                                    mma_op, tCrA, tCrB, acc_tensor, k_tiles, is_leader_cta, cta_rank)
+                                    ab_pipeline,
+                                    acc_pipeline,
+                                    ab_consumer_state,
+                                    acc_producer_state,
+                                    mma_op,
+                                    tCrA,
+                                    tCrB,
+                                    acc_tensor,
+                                    k_tiles,
+                                    is_leader_cta,
+                                    cta_rank,
+                                )
                             elif cutlass.const_expr(not self.has_shared):
                                 ab_consumer_state, sf_consumer_state, acc_producer_state = mxgemm.mma_blockscaled(
-                                    ab_pipeline, sf_pipeline, acc_pipeline, ab_consumer_state,
-                                    sf_consumer_state, acc_producer_state, arena, acc_ptr, k_tiles)
+                                    ab_pipeline, sf_pipeline, acc_pipeline, ab_consumer_state, sf_consumer_state, acc_producer_state, arena, acc_ptr, k_tiles
+                                )
                             else:
                                 if kind >= Int32(ROUTED_GATE_UP):
                                     # The block-scaled MMAs read the e4m3 rings and scale rings in
                                     # ``arena`` by descriptor (issued by one lane, no atoms).
                                     ab_consumer_state, sf_consumer_state, acc_producer_state = mxgemm.mma_blockscaled(
-                                        ab_pipeline, sf_pipeline, acc_pipeline, ab_consumer_state,
-                                        sf_consumer_state, acc_producer_state, arena, acc_ptr, k_tiles)
+                                        ab_pipeline,
+                                        sf_pipeline,
+                                        acc_pipeline,
+                                        ab_consumer_state,
+                                        sf_consumer_state,
+                                        acc_producer_state,
+                                        arena,
+                                        acc_ptr,
+                                        k_tiles,
+                                    )
                                 else:
                                     ab_consumer_state, acc_producer_state, mma_op = self.collective.mma(
-                                        ab_pipeline, acc_pipeline, ab_consumer_state, acc_producer_state,
-                                        mma_op, tCrA, tCrB, acc_tensor, k_tiles, is_leader_cta, cta_rank)
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_consumer_state,
+                                        acc_producer_state,
+                                        mma_op,
+                                        tCrA,
+                                        tCrB,
+                                        acc_tensor,
+                                        k_tiles,
+                                        is_leader_cta,
+                                        cta_rank,
+                                    )
                         elif warp < Int32(4):
                             if cutlass.const_expr(not self.shared_fc1_only):
                                 if kind == Int32(ROUTED_GATE_UP):
                                     acc_consumer_state = self._epilogue_gate_up_fused(
-                                        tiled_mma, epi_tile, acc_ptr, acc_pipeline, acc_consumer_state, thread, cta_rank,
-                                        row, column, macro, hidden_row_block_ready, intermediate_size, num_local_tokens,
-                                        macrobatch_size, swiglu_limit, mxfp8_atoms, mxfp8_tensors, d_stages,
-                                        situ_beta1, situ_beta2)
+                                        tiled_mma,
+                                        epi_tile,
+                                        acc_ptr,
+                                        acc_pipeline,
+                                        acc_consumer_state,
+                                        thread,
+                                        cta_rank,
+                                        row,
+                                        column,
+                                        macro,
+                                        hidden_row_block_ready,
+                                        intermediate_size,
+                                        num_local_tokens,
+                                        macrobatch_size,
+                                        swiglu_limit,
+                                        mxfp8_atoms,
+                                        mxfp8_tensors,
+                                        d_stages,
+                                        situ_beta1,
+                                        situ_beta2,
+                                    )
                                 elif kind == Int32(ROUTED_DOWN):
-                                    acc_consumer_state = self._epilogue_gemm(d_atoms[routed_d_down], d_tensors[routed_d_down],
-                                        tiled_mma, epi_tile, sD, acc_ptr,
-                                        acc_pipeline, acc_consumer_state, thread, cta_rank, row, column, kind, macro, mini,
-                                        num_tokens, gate_up_tile_ready, y_routed_ready, y_routed_done,
-                                        routed_hidden_size, intermediate_size, macrobatch_size, minibatch_size,
-                                        is_routed_down=True, is_shared_down=False)
+                                    acc_consumer_state = self._epilogue_gemm(
+                                        d_atoms[routed_d_down],
+                                        d_tensors[routed_d_down],
+                                        tiled_mma,
+                                        epi_tile,
+                                        sD,
+                                        acc_ptr,
+                                        acc_pipeline,
+                                        acc_consumer_state,
+                                        thread,
+                                        cta_rank,
+                                        row,
+                                        column,
+                                        kind,
+                                        macro,
+                                        mini,
+                                        num_tokens,
+                                        gate_up_tile_ready,
+                                        y_routed_ready,
+                                        y_routed_done,
+                                        routed_hidden_size,
+                                        intermediate_size,
+                                        macrobatch_size,
+                                        minibatch_size,
+                                        is_routed_down=True,
+                                        is_shared_down=False,
+                                    )
                             if cutlass.const_expr(self.has_shared):
                                 if kind == Int32(SHARED_GATE):
-                                    acc_consumer_state = self._epilogue_gemm(d_atoms[0], d_tensors[0],
-                                        tiled_mma, epi_tile, sD, acc_ptr,
-                                        acc_pipeline, acc_consumer_state, thread, cta_rank, row, column, kind, macro, mini,
-                                        num_tokens, gate_up_tile_ready, y_routed_ready, y_routed_done,
-                                        shared_hidden_size, intermediate_size, macrobatch_size, minibatch_size,
-                                        is_routed_down=False, is_shared_down=False)
+                                    acc_consumer_state = self._epilogue_gemm(
+                                        d_atoms[0],
+                                        d_tensors[0],
+                                        tiled_mma,
+                                        epi_tile,
+                                        sD,
+                                        acc_ptr,
+                                        acc_pipeline,
+                                        acc_consumer_state,
+                                        thread,
+                                        cta_rank,
+                                        row,
+                                        column,
+                                        kind,
+                                        macro,
+                                        mini,
+                                        num_tokens,
+                                        gate_up_tile_ready,
+                                        y_routed_ready,
+                                        y_routed_done,
+                                        shared_hidden_size,
+                                        intermediate_size,
+                                        macrobatch_size,
+                                        minibatch_size,
+                                        is_routed_down=False,
+                                        is_shared_down=False,
+                                    )
                                 elif kind == Int32(SHARED_UP):
-                                    acc_consumer_state = self._epilogue_gemm(d_atoms[1], d_tensors[1],
-                                        tiled_mma, epi_tile, sD, acc_ptr,
-                                        acc_pipeline, acc_consumer_state, thread, cta_rank, row, column, kind, macro, mini,
-                                        num_tokens, gate_up_tile_ready, y_routed_ready, y_routed_done,
-                                        shared_hidden_size, intermediate_size, macrobatch_size, minibatch_size,
-                                        is_routed_down=False, is_shared_down=False)
+                                    acc_consumer_state = self._epilogue_gemm(
+                                        d_atoms[1],
+                                        d_tensors[1],
+                                        tiled_mma,
+                                        epi_tile,
+                                        sD,
+                                        acc_ptr,
+                                        acc_pipeline,
+                                        acc_consumer_state,
+                                        thread,
+                                        cta_rank,
+                                        row,
+                                        column,
+                                        kind,
+                                        macro,
+                                        mini,
+                                        num_tokens,
+                                        gate_up_tile_ready,
+                                        y_routed_ready,
+                                        y_routed_done,
+                                        shared_hidden_size,
+                                        intermediate_size,
+                                        macrobatch_size,
+                                        minibatch_size,
+                                        is_routed_down=False,
+                                        is_shared_down=False,
+                                    )
                                 elif cutlass.const_expr(not self.shared_fc1_only):
                                     if kind == Int32(SHARED_DOWN):
-                                        acc_consumer_state = self._epilogue_gemm(d_atoms[2], d_tensors[2],
-                                            tiled_mma, epi_tile, sD, acc_ptr,
-                                            acc_pipeline, acc_consumer_state, thread, cta_rank, row, column, kind, macro, mini,
-                                            num_tokens, gate_up_tile_ready, y_routed_ready, y_routed_done,
-                                            shared_hidden_size, intermediate_size, macrobatch_size, minibatch_size,
-                                            is_routed_down=False, is_shared_down=True)
+                                        acc_consumer_state = self._epilogue_gemm(
+                                            d_atoms[2],
+                                            d_tensors[2],
+                                            tiled_mma,
+                                            epi_tile,
+                                            sD,
+                                            acc_ptr,
+                                            acc_pipeline,
+                                            acc_consumer_state,
+                                            thread,
+                                            cta_rank,
+                                            row,
+                                            column,
+                                            kind,
+                                            macro,
+                                            mini,
+                                            num_tokens,
+                                            gate_up_tile_ready,
+                                            y_routed_ready,
+                                            y_routed_done,
+                                            shared_hidden_size,
+                                            intermediate_size,
+                                            macrobatch_size,
+                                            minibatch_size,
+                                            is_routed_down=False,
+                                            is_shared_down=True,
+                                        )
                 clc_pipeline.consumer_wait(consumer_state)
                 # get_current_work() ends with the scheduler's own fence.proxy.async.shared::cta (CuTe DSL 4.8,
                 # insert_fence, on unless create() turns it off): every lane's read of the response is ordered
@@ -2124,8 +3060,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                         next_active = Int32(1)
                         if cutlass.const_expr(self.has_shared):
                             # Whether the next item is a CTA-local SwiGLU task: two compares, not a second decode.
-                            next_is_swiglu = self._task_is_swiglu(
-                                next_cluster - Int32(comm_clusters), tc_shared_gate, tc_shared_swiglu, tc_shared_total)
+                            next_is_swiglu = self._task_is_swiglu(next_cluster - Int32(comm_clusters), tc_shared_gate, tc_shared_swiglu, tc_shared_total)
                 if cutlass.const_expr(self.has_shared):
                     if kind == Int32(SHARED_SWIGLU) and next_active != Int32(0):
                         if next_is_swiglu == Int32(0):
@@ -2143,13 +3078,11 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                     drain_producer.advance()
                     lane_stage = lane_stage + Int32(1)
                 response = (clc_drain_responses + warp * Int32(4)).align(min_align=16)
-                drain_scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                    scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), response)
+                drain_scheduler = utils.ClcDynamicPersistentTileScheduler.create(scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), response)
                 needs_drain = Int32(0)
                 if work.is_valid_tile:
                     needs_drain = Int32(1)
-                self._drain_clc_capacity_tail(needs_drain, drain_pipeline,
-                    drain_consumer, drain_producer, drain_scheduler, cta_rank)
+                self._drain_clc_capacity_tail(needs_drain, drain_pipeline, drain_consumer, drain_producer, drain_scheduler, cta_rank)
             tmem.relinquish_alloc_permit()
             tmem.free(acc_ptr)
 
@@ -2161,54 +3094,138 @@ class _PersistentMxfp8FwdMegaE4m3Context(_PersistentMxfp8FwdMega):
     kernel; the rest of the kernel is shared."""
 
     @cute.jit
-    def __call__(self,
-        x_peer_table: cute.Tensor, combine_peer_table: cute.Tensor,
-        schedule_peer_rank: cute.Tensor, schedule_peer_token_idx: cute.Tensor,
-        num_tokens: cute.Tensor, tokens_per_expert: cute.Tensor,
-        x_shared: cute.Tensor, x_routed: cute.Tensor,
-        shared_gate_weights: cute.Tensor, routed_gate_weights: cute.Tensor,
-        shared_up_weights: cute.Tensor, routed_up_weights: cute.Tensor,
-        shared_down_weights: cute.Tensor, routed_down_weights: cute.Tensor,
+    def __call__(
+        self,
+        x_peer_table: cute.Tensor,
+        combine_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens: cute.Tensor,
+        tokens_per_expert: cute.Tensor,
+        x_shared: cute.Tensor,
+        x_routed: cute.Tensor,
+        shared_gate_weights: cute.Tensor,
+        routed_gate_weights: cute.Tensor,
+        shared_up_weights: cute.Tensor,
+        routed_up_weights: cute.Tensor,
+        shared_down_weights: cute.Tensor,
+        routed_down_weights: cute.Tensor,
         gate_shared: cute.Tensor,
         up_shared: cute.Tensor,
-        hidden_shared: cute.Tensor, hidden_routed: cute.Tensor,
-        y_shared: cute.Tensor, y_routed: cute.Tensor,
-        gate_up_tile_ready: cute.Tensor, hidden_row_block_ready: cute.Tensor,
-        x_routed_ready: cute.Tensor, y_routed_ready: cute.Tensor, y_routed_done: cute.Tensor,
-        routed_storage_tables: cute.Tensor, routed_descriptors: cute.Tensor,  # split weights, as in the base kernel
+        hidden_shared: cute.Tensor,
+        hidden_routed: cute.Tensor,
+        y_shared: cute.Tensor,
+        y_routed: cute.Tensor,
+        gate_up_tile_ready: cute.Tensor,
+        hidden_row_block_ready: cute.Tensor,
+        x_routed_ready: cute.Tensor,
+        y_routed_ready: cute.Tensor,
+        y_routed_done: cute.Tensor,
+        routed_storage_tables: cute.Tensor,
+        routed_descriptors: cute.Tensor,  # split weights, as in the base kernel
         build_descriptors: Int32,  # 1: this launch builds the split descriptors
-        routed_gate_weights_sc: cute.Tensor, routed_up_weights_sc: cute.Tensor,
+        routed_gate_weights_sc: cute.Tensor,
+        routed_up_weights_sc: cute.Tensor,
         routed_down_weights_sc: cute.Tensor,
-        x_routed_sc: cute.Tensor, x_routed_t: cute.Tensor, x_routed_sc_t: cute.Tensor,
-        gate_routed_fp8: cute.Tensor, gate_routed_sc: cute.Tensor,
-        up_routed_fp8: cute.Tensor, up_routed_sc: cute.Tensor,
-        hidden_routed_sc: cute.Tensor, hidden_routed_t: cute.Tensor, hidden_routed_sc_t: cute.Tensor,
-        intermediate_size: Int32, num_local_experts: Int32, topk: Int32,
-        num_local_tokens: Int32, schedule_capacity: Int32,
-        macrobatch_size: Int32, minibatch_size: Int32,
-        num_comm_sms: Int32, swiglu_limit: Float32,
+        x_routed_sc: cute.Tensor,
+        x_routed_t: cute.Tensor,
+        x_routed_sc_t: cute.Tensor,
+        gate_routed_fp8: cute.Tensor,
+        gate_routed_sc: cute.Tensor,
+        up_routed_fp8: cute.Tensor,
+        up_routed_sc: cute.Tensor,
+        hidden_routed_sc: cute.Tensor,
+        hidden_routed_t: cute.Tensor,
+        hidden_routed_sc_t: cute.Tensor,
+        intermediate_size: Int32,
+        num_local_experts: Int32,
+        topk: Int32,
+        num_local_tokens: Int32,
+        schedule_capacity: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        swiglu_limit: Float32,
         up_row_offset: Int32,  # a combined FC1's Up row offset, as in the base kernel
-        situ_beta1: Float32, situ_beta2: Float32,  # SiTU-GLU's betas, as in the base kernel
-        stream: cuda.CUstream):
+        situ_beta1: Float32,
+        situ_beta2: Float32,  # SiTU-GLU's betas, as in the base kernel
+        stream: cuda.CUstream,
+    ):
         self._launch(
-            x_peer_table, combine_peer_table, schedule_peer_rank, schedule_peer_token_idx,
-            num_tokens, tokens_per_expert, x_shared, x_routed,
-            shared_gate_weights, routed_gate_weights, shared_up_weights, routed_up_weights,
-            shared_down_weights, routed_down_weights, gate_shared, up_shared,
-            hidden_shared, hidden_routed, y_shared, y_routed,
-            gate_up_tile_ready, hidden_row_block_ready, x_routed_ready, y_routed_ready, y_routed_done,
-            intermediate_size, num_local_experts, topk, num_local_tokens, schedule_capacity,
-            macrobatch_size, minibatch_size, num_comm_sms, swiglu_limit, stream,
-            routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-            x_routed_sc, x_routed_t, x_routed_sc_t, (gate_routed_fp8, gate_routed_sc, up_routed_fp8, up_routed_sc),
-            hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t,
-            up_row_offset, routed_storage_tables, routed_descriptors, situ_beta1, situ_beta2,
-            build_descriptors)
+            x_peer_table,
+            combine_peer_table,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            num_tokens,
+            tokens_per_expert,
+            x_shared,
+            x_routed,
+            shared_gate_weights,
+            routed_gate_weights,
+            shared_up_weights,
+            routed_up_weights,
+            shared_down_weights,
+            routed_down_weights,
+            gate_shared,
+            up_shared,
+            hidden_shared,
+            hidden_routed,
+            y_shared,
+            y_routed,
+            gate_up_tile_ready,
+            hidden_row_block_ready,
+            x_routed_ready,
+            y_routed_ready,
+            y_routed_done,
+            intermediate_size,
+            num_local_experts,
+            topk,
+            num_local_tokens,
+            schedule_capacity,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            swiglu_limit,
+            stream,
+            routed_gate_weights_sc,
+            routed_up_weights_sc,
+            routed_down_weights_sc,
+            x_routed_sc,
+            x_routed_t,
+            x_routed_sc_t,
+            (gate_routed_fp8, gate_routed_sc, up_routed_fp8, up_routed_sc),
+            hidden_routed_sc,
+            hidden_routed_t,
+            hidden_routed_sc_t,
+            up_row_offset,
+            routed_storage_tables,
+            routed_descriptors,
+            situ_beta1,
+            situ_beta2,
+            build_descriptors,
+        )
 
-    def _mxfp8_atoms(self, x_routed, hidden_routed, routed_gate_weights, routed_up_weights, routed_down_weights,
-                     routed_gate_weights_sc, routed_up_weights_sc, routed_down_weights_sc,
-                     x_routed_sc, x_routed_t, x_routed_sc_t, gate_routed_fp8, gate_routed_sc, up_routed_fp8,
-                     up_routed_sc, hidden_routed_sc, hidden_routed_t, hidden_routed_sc_t):
+    def _mxfp8_atoms(
+        self,
+        x_routed,
+        hidden_routed,
+        routed_gate_weights,
+        routed_up_weights,
+        routed_down_weights,
+        routed_gate_weights_sc,
+        routed_up_weights_sc,
+        routed_down_weights_sc,
+        x_routed_sc,
+        x_routed_t,
+        x_routed_sc_t,
+        gate_routed_fp8,
+        gate_routed_sc,
+        up_routed_fp8,
+        up_routed_sc,
+        hidden_routed_sc,
+        hidden_routed_t,
+        hidden_routed_sc_t,
+    ):
         """The ``_Mx`` lists: scale-load atoms over the scale tiles, e4m3 tile-store atoms."""
         m = self.mxfp8_collective
         sfa_layout = cute.slice_(m.sfa_smem_layout_staged, (None, None, None, 0))
@@ -2218,24 +3235,36 @@ class _PersistentMxfp8FwdMegaE4m3Context(_PersistentMxfp8FwdMega):
 
         def sfa_pair(scales, operand):
             return cute.nvgpu.make_tiled_tma_atom_A(
-                sfa_op, mxgemm.scale_operand(scales, operand.shape), sfa_layout, m.mma_tiler, m.tiled_mma,
-                m.cluster_layout_vmnk.shape, internal_type=cutlass.Int16)
+                sfa_op,
+                mxgemm.scale_operand(scales, operand.shape),
+                sfa_layout,
+                m.mma_tiler,
+                m.tiled_mma,
+                m.cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
         def sfb_pair(scales, operand):
             return cute.nvgpu.make_tiled_tma_atom_B(
-                sfb_op, mxgemm.scale_operand(scales, operand.shape), sfb_layout, m.mma_tiler_sfb, m.tiled_mma_sfb,
-                m.cluster_layout_sfb_vmnk.shape, internal_type=cutlass.Int16)
+                sfb_op,
+                mxgemm.scale_operand(scales, operand.shape),
+                sfb_layout,
+                m.mma_tiler_sfb,
+                m.tiled_mma_sfb,
+                m.cluster_layout_sfb_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
         def store_pair(tensor, columns, rows=QUANT_TILE):
             return cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), tensor,
-                cute.make_layout((rows, columns), stride=(columns, 1)), (rows, columns))
+                cpasync.CopyBulkTensorTileS2GOp(), tensor, cute.make_layout((rows, columns), stride=(columns, 1)), (rows, columns)
+            )
 
         def store_pair_transposed(tensor):
             # The fused epilogue's transposed Hidden: 32 rows x 128 B under the 128 B swizzle.
             return cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.hidden_t_smem_layout(),
-                (mxgemm.HIDDEN_T_TILE_ROWS, QUANT_TILE))
+                cpasync.CopyBulkTensorTileS2GOp(), tensor, mxgemm.hidden_t_smem_layout(), (mxgemm.HIDDEN_T_TILE_ROWS, QUANT_TILE)
+            )
 
         pairs = [
             sfa_pair(x_routed_sc, x_routed),
@@ -2249,44 +3278,84 @@ class _PersistentMxfp8FwdMegaE4m3Context(_PersistentMxfp8FwdMega):
             store_pair_transposed(hidden_routed_t),
         ]
         tensors = [p[1] for p in pairs] + [  # x_routed_t plain, then the scales (see _MxE4m3Context)
-            x_routed_t, x_routed_sc, x_routed_sc_t, gate_routed_sc, up_routed_sc, hidden_routed_sc, hidden_routed_sc_t]
+            x_routed_t,
+            x_routed_sc,
+            x_routed_sc_t,
+            gate_routed_sc,
+            up_routed_sc,
+            hidden_routed_sc,
+            hidden_routed_sc_t,
+        ]
         assert len(tensors) == _MxE4m3Context.HIDDEN_SC_T + 1 and tensors[_MxE4m3Context.X_T_ROWS] is x_routed_t
         return [p[0] for p in pairs], tensors
 
     @cute.jit
-    def _epilogue_gate_up_fused(self, tiled_mma, epi_tile, acc_ptr, acc_pipeline, acc_consumer_state,
-                                thread: Int32, cta_rank: Int32, row: Int32, column: Int32, macro: Int32,
-                                hidden_row_block_ready, intermediate_size: Int32, num_local_tokens: Int32,
-                                macro_size: Int32, swiglu_limit: Float32, atoms: list, tensors: list,
-                                d_stages: cute.Pointer, situ_beta1=None, situ_beta2=None):
+    def _epilogue_gate_up_fused(
+        self,
+        tiled_mma,
+        epi_tile,
+        acc_ptr,
+        acc_pipeline,
+        acc_consumer_state,
+        thread: Int32,
+        cta_rank: Int32,
+        row: Int32,
+        column: Int32,
+        macro: Int32,
+        hidden_row_block_ready,
+        intermediate_size: Int32,
+        num_local_tokens: Int32,
+        macro_size: Int32,
+        swiglu_limit: Float32,
+        atoms: list,
+        tensors: list,
+        d_stages: cute.Pointer,
+        situ_beta1=None,
+        situ_beta2=None,
+    ):
         """The fused routed FC1 epilogue (``mxgemm.store_acc_fused_swiglu_e4m3_context``): the Gate / Up e4m3
         context, Hidden quantized in both layouts, the four scale tiles; then ``hidden_row_block_ready`` of the
         256-row block, once per CTA (``2 x (intermediate / 128)`` arrivals per block, the Down's
         expectation).  ``situ_beta1`` / ``situ_beta2``: Float32 in the is_situ variant, None otherwise."""
         collective = self.collective
-        fake = tiled_mma.make_fragment_C(cute.append(
-            tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
+        fake = tiled_mma.make_fragment_C(cute.append(tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
         acc_tensor = cute.make_tensor(acc_ptr, fake.layout)
-        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(
-            thread, acc_tensor, epi_tile, True)
-        acc_partition = cute.group_modes(
-            acc_partition[None, None, None, None, None, 0], 3, 5)
+        t2r, acc_partition, r_acc = collective.epilog_tmem_copy_and_partition(thread, acc_tensor, epi_tile, True)
+        acc_partition = cute.group_modes(acc_partition[None, None, None, None, None, 0], 3, 5)
         acc_consumer_state = mxgemm.store_acc_fused_swiglu_e4m3_context(
-            collective, t2r, acc_partition, r_acc,
-            atoms[_MxE4m3Context.GATE_FP8], tensors[_MxE4m3Context.GATE_FP8],
+            collective,
+            t2r,
+            acc_partition,
+            r_acc,
+            atoms[_MxE4m3Context.GATE_FP8],
+            tensors[_MxE4m3Context.GATE_FP8],
             tensors[_MxE4m3Context.GATE_SC].iterator,
-            atoms[_MxE4m3Context.UP_FP8], tensors[_MxE4m3Context.UP_FP8], tensors[_MxE4m3Context.UP_SC].iterator,
-            atoms[_MxE4m3Context.HIDDEN_FP8], tensors[_MxE4m3Context.HIDDEN_FP8],
+            atoms[_MxE4m3Context.UP_FP8],
+            tensors[_MxE4m3Context.UP_FP8],
+            tensors[_MxE4m3Context.UP_SC].iterator,
+            atoms[_MxE4m3Context.HIDDEN_FP8],
+            tensors[_MxE4m3Context.HIDDEN_FP8],
             tensors[_MxE4m3Context.HIDDEN_SC].iterator,
-            atoms[_MxE4m3Context.HIDDEN_T], tensors[_MxE4m3Context.HIDDEN_T],
+            atoms[_MxE4m3Context.HIDDEN_T],
+            tensors[_MxE4m3Context.HIDDEN_T],
             tensors[_MxE4m3Context.HIDDEN_SC_T].iterator,
-            intermediate_size // Int32(QUANT_TILE), macro_size // Int32(QUANT_TILE), d_stages,
-            row * Int32(2) + cta_rank, column, self.is_clamped, swiglu_limit,
-            acc_pipeline, acc_consumer_state, thread, self.is_situ, situ_beta1, situ_beta2)
+            intermediate_size // Int32(QUANT_TILE),
+            macro_size // Int32(QUANT_TILE),
+            d_stages,
+            row * Int32(2) + cta_rank,
+            column,
+            self.is_clamped,
+            swiglu_limit,
+            acc_pipeline,
+            acc_consumer_state,
+            thread,
+            self.is_situ,
+            situ_beta1,
+            situ_beta2,
+        )
         gemm.finish_store(thread)
         if thread == Int32(0):
-            _counter_arrive_release_gpu(
-                hidden_row_block_ready, Int32(num_local_tokens // 256) + macro * Int32(macro_size // 256) + row)
+            _counter_arrive_release_gpu(hidden_row_block_ready, Int32(num_local_tokens // 256) + macro * Int32(macro_size // 256) + row)
         return acc_consumer_state
 
 
@@ -2306,9 +3375,17 @@ class _StateWithoutRoutedRing:
         return getattr(self._state, name)
 
 
-def make_mega_args_mxfp8(*args, routed_weight_scales, up_row_offset: int = 0, situ_beta=(0.0, 0.0),
-                         routed_storage_tables=None, routed_descriptors=None, build_descriptors: int = 1,
-                         launch: bool = False, **kwargs):
+def make_mega_args_mxfp8(
+    *args,
+    routed_weight_scales,
+    up_row_offset: int = 0,
+    situ_beta=(0.0, 0.0),
+    routed_storage_tables=None,
+    routed_descriptors=None,
+    build_descriptors: int = 1,
+    launch: bool = False,
+    **kwargs,
+):
     """``make_mega_args`` for ``_PersistentMxfp8FwdMega``: the BF16 builder's arguments (the routed
     weights, ``state.x_routed`` and ``state.hidden_routed`` are e4m3; the BF16 Gate / Up ring entries
     dropped, the fused FC1 writes the Gate / Up context instead) with the scale tiles, the transposed
@@ -2365,10 +3442,8 @@ def make_mega_args_mxfp8(*args, routed_weight_scales, up_row_offset: int = 0, si
             # than carried by the BF16 builder.
             # dynamic_layout_tensor picks the unit-stride dimension itself: the experts for
             # the (operands, E) table, the only one for the descriptor bytes.
-            arguments["routed_storage_tables"] = dynamic_tensor(_routed_tables_or_placeholder(
-                routed_storage_tables, state.y_routed_done.device))
-            arguments["routed_descriptors"] = dynamic_tensor(_routed_descriptors_or_placeholder(
-                routed_descriptors, state.y_routed_done.device))
+            arguments["routed_storage_tables"] = dynamic_tensor(_routed_tables_or_placeholder(routed_storage_tables, state.y_routed_done.device))
+            arguments["routed_descriptors"] = dynamic_tensor(_routed_descriptors_or_placeholder(routed_descriptors, state.y_routed_done.device))
             arguments["build_descriptors"] = scalar(build_descriptors)
         if name == "swiglu_limit":
             # Immediately after the last scalar of the BF16 ABI, as __call__ declares them.
@@ -2391,10 +3466,18 @@ def mega_class(gate_up_context: str = "mxfp8") -> type:
     return {"bf16": _PersistentMxfp8FwdMega, "mxfp8": _PersistentMxfp8FwdMegaE4m3Context}[gate_up_context]
 
 
-def prepare_mega_mxfp8(*args, is_clamped: bool, task_decode: TaskDecode, gate_up_context: str = "mxfp8",
-                       is_situ: bool = False,
-                       split_weights: bool = False, has_shared: bool = True, shared_fc1_only: bool = False,
-                       has_tail: bool = False, **kwargs):
+def prepare_mega_mxfp8(
+    *args,
+    is_clamped: bool,
+    task_decode: TaskDecode,
+    gate_up_context: str = "mxfp8",
+    is_situ: bool = False,
+    split_weights: bool = False,
+    has_shared: bool = True,
+    shared_fc1_only: bool = False,
+    has_tail: bool = False,
+    **kwargs,
+):
     """Compile the (clamp mode, task decode, Gate / Up context, routed weight layout, activation, shared
     expert, shared FC1 alone, tail tiles) variant once; the executor's positional ABI is ``__call__``'s order."""
 
@@ -2403,11 +3486,19 @@ def prepare_mega_mxfp8(*args, is_clamped: bool, task_decode: TaskDecode, gate_up
     parameters = tuple(inspect.signature(kernel_class.__call__).parameters)[1:]
     if tuple(cute_kwargs) != parameters:
         raise RuntimeError("make_mega_args_mxfp8 keys must match __call__ parameters in order")
-    return cute.compile(kernel_class(is_clamped=is_clamped, task_decode=task_decode,
-                                     split_weights=split_weights, is_situ=is_situ,
-                                     has_shared=has_shared, shared_fc1_only=shared_fc1_only,
-                                     has_tail=has_tail),
-                        **cute_kwargs, options=COMPILE_OPTIONS)
+    return cute.compile(
+        kernel_class(
+            is_clamped=is_clamped,
+            task_decode=task_decode,
+            split_weights=split_weights,
+            is_situ=is_situ,
+            has_shared=has_shared,
+            shared_fc1_only=shared_fc1_only,
+            has_tail=has_tail,
+        ),
+        **cute_kwargs,
+        options=COMPILE_OPTIONS,
+    )
 
 
 __all__ = [

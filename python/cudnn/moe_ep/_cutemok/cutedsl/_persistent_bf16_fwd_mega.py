@@ -39,7 +39,7 @@ Private device module; the public entries are ``persistent_bf16_fwd.forward_bf16
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import inspect
 
@@ -107,7 +107,6 @@ from ._fwd_device_helpers import (
     _counter_wait_gpu,
     _ceil_div_i32,
 )
-
 
 CLUSTER_SHAPE = (CLUSTER_SIZE, 1, 1)
 FUSED_GATE_UP_TASK_GROUP_SIZE = 1
@@ -484,18 +483,36 @@ def _routed_expert_tile_i32(
     see the helpers."""
     if cutlass.const_expr(task_decode == TaskDecode.LINEAR_SCAN):
         return _decode_linear_scan(
-            tokens_per_expert, expert_cu_end, expert_stride, expert_groups,
-            first_row_block, minibatch_row_blocks, column_blocks, task_index,
+            tokens_per_expert,
+            expert_cu_end,
+            expert_stride,
+            expert_groups,
+            first_row_block,
+            minibatch_row_blocks,
+            column_blocks,
+            task_index,
         )
     elif cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
         return _decode_smem_binary(
-            tokens_per_expert, expert_cu_end, expert_stride, expert_groups,
-            first_row_block, minibatch_row_blocks, column_blocks, task_index,
+            tokens_per_expert,
+            expert_cu_end,
+            expert_stride,
+            expert_groups,
+            first_row_block,
+            minibatch_row_blocks,
+            column_blocks,
+            task_index,
         )
     else:
         return _decode_smem_group(
-            tokens_per_expert, expert_cu_end, expert_stride, expert_groups,
-            first_row_block, minibatch_row_blocks, column_blocks, task_index,
+            tokens_per_expert,
+            expert_cu_end,
+            expert_stride,
+            expert_groups,
+            first_row_block,
+            minibatch_row_blocks,
+            column_blocks,
+            task_index,
         )
 
 
@@ -567,20 +584,23 @@ def _routed_gate_up_tile_i32(
     (the swap-AB tiles subtract it from the expert's valid count).
     """
 
-    global_minibatch = (
-        macrobatch_index * Int32(macrobatch_size // minibatch_size) + minibatch_index
-    )
+    global_minibatch = macrobatch_index * Int32(macrobatch_size // minibatch_size) + minibatch_index
     minibatch_row_blocks = Int32(minibatch_size // MLP_TILE_ROWS)
     first_row_block = global_minibatch * minibatch_row_blocks
     column_blocks = intermediate_size // Int32(_GATE_LOGICAL_N)
     valid, expert_index, global_row_block, column_block, expert_row_offset = _routed_expert_tile_i32(
-        tokens_per_expert, expert_cu_end, expert_stride, expert_groups, task_decode,
-        first_row_block, minibatch_row_blocks, column_blocks, task_index,
+        tokens_per_expert,
+        expert_cu_end,
+        expert_stride,
+        expert_groups,
+        task_decode,
+        first_row_block,
+        minibatch_row_blocks,
+        column_blocks,
+        task_index,
     )
 
-    macrobatch_row_block = global_row_block - (
-        macrobatch_index * Int32(macrobatch_size // MLP_TILE_ROWS)
-    )
+    macrobatch_row_block = global_row_block - (macrobatch_index * Int32(macrobatch_size // MLP_TILE_ROWS))
     # The fused epilogue publishes Hidden directly.  The Gate/Up-tile counter
     # stays in the launch arguments but is not consumed on this edge.
     ready_index = Int32(shared_row_blocks) + global_row_block
@@ -590,9 +610,7 @@ def _routed_gate_up_tile_i32(
         num_tokens - minibatch_first_row,
     )
     # x_routed_ready: one arrival per communication tile of the minibatch.
-    dispatch_required = _ceil_div_i32(
-        minibatch_rows, Int32(comm_tile_shape.rows)
-    ) * routed_comm_tile_columns
+    dispatch_required = _ceil_div_i32(minibatch_rows, Int32(comm_tile_shape.rows)) * routed_comm_tile_columns
     return (
         valid,
         expert_index,
@@ -625,24 +643,25 @@ def _routed_down_tile_i32(
     """Decode a routed Down tile and its two readiness edges (last value: the expert's rows
     before this block, as in _routed_gate_up_tile_i32)."""
 
-    global_minibatch = (
-        macrobatch_index * Int32(macrobatch_size // minibatch_size) + minibatch_index
-    )
+    global_minibatch = macrobatch_index * Int32(macrobatch_size // minibatch_size) + minibatch_index
     minibatch_row_blocks = Int32(minibatch_size // MLP_TILE_ROWS)
     first_row_block = global_minibatch * minibatch_row_blocks
     column_blocks = routed_column_blocks
     valid, expert_index, global_row_block, column_block, expert_row_offset = _routed_expert_tile_i32(
-        tokens_per_expert, expert_cu_end, expert_stride, expert_groups, task_decode,
-        first_row_block, minibatch_row_blocks, column_blocks, task_index,
+        tokens_per_expert,
+        expert_cu_end,
+        expert_stride,
+        expert_groups,
+        task_decode,
+        first_row_block,
+        minibatch_row_blocks,
+        column_blocks,
+        task_index,
     )
 
-    macrobatch_row_block = global_row_block - (
-        macrobatch_index * Int32(macrobatch_size // MLP_TILE_ROWS)
-    )
+    macrobatch_row_block = global_row_block - (macrobatch_index * Int32(macrobatch_size // MLP_TILE_ROWS))
     hidden_ready_index = Int32(shared_row_blocks) + global_row_block
-    hidden_ready_required = Int32(
-        (MLP_TILE_ROWS // SWIGLU_TILE_ROWS) * (intermediate_size // SWIGLU_TILE_COLUMNS)
-    )
+    hidden_ready_required = Int32((MLP_TILE_ROWS // SWIGLU_TILE_ROWS) * (intermediate_size // SWIGLU_TILE_COLUMNS))
     return (
         valid,
         expert_index,
@@ -693,9 +712,7 @@ def _store_task_info(
 @cute.jit
 def _load_task_info(
     s_task_info: cute.Tensor, stage: Int32, s_task_taken: cute.Tensor, warp: Int32
-) -> tuple[
-    Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32
-]:
+) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
     """Read the record of stage ``stage`` (TASK_INFO_FIELDS order); whole warp.  Every word is
     marked warp-uniform: the values drive MMA/TMA descriptors and loop bounds, and a plain
     shared-memory load is not provably uniform to the compiler.
@@ -718,8 +735,7 @@ def _load_task_info(
 def _aligned_bf16_matrix(tensor: cute.Tensor) -> cute.Tensor:
     """Preserve dynamic dimensions/64-bit strides, asserting validated TMA alignment."""
     if cutlass.const_expr(cute.rank(tensor) == 3):
-        strides = (cute.assume(tensor.stride[0], divby=8), 1,
-                   cute.assume(tensor.stride[2], divby=8))
+        strides = (cute.assume(tensor.stride[0], divby=8), 1, cute.assume(tensor.stride[2], divby=8))
     else:
         strides = (cute.assume(tensor.stride[0], divby=8), 1)
     return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=strides))
@@ -730,10 +746,18 @@ class _PersistentBf16FwdMega:
     compile-time variant flags: each selects code, and a kernel argument used by one variant only is
     ``None`` (not a kernel parameter) in the others."""
 
-    def __init__(self, is_clamped: bool, task_decode: TaskDecode, epilogue_combine: bool = False,
-                 split_weights: bool = False, is_situ: bool = False,
-                 has_shared: bool = True, shared_fc1_only: bool = False, has_tail: bool = False,
-                 comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE) -> None:
+    def __init__(
+        self,
+        is_clamped: bool,
+        task_decode: TaskDecode,
+        epilogue_combine: bool = False,
+        split_weights: bool = False,
+        is_situ: bool = False,
+        has_shared: bool = True,
+        shared_fc1_only: bool = False,
+        has_tail: bool = False,
+        comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+    ) -> None:
         # The communication tile shape (contract CommTileShape, CuteMoKConfig.comm_tile_shape): the one compile-time
         # parameter of the communication CTAs, like the compute tile sizes.  A communication warp moves one tile at a
         # time through its 32 KiB buffer; every count derived from it (tile rows per minibatch, column blocks per row,
@@ -855,30 +879,16 @@ class _PersistentBf16FwdMega:
         if cutlass.const_expr(self.has_shared):
             shared_row_blocks = num_local_tokens // MLP_TILE_ROWS
         minibatch_row_blocks = minibatch_size // MLP_TILE_ROWS
-        shared_gate_up_raw_tasks = shared_row_blocks * (
-            intermediate_size // _GATE_LOGICAL_N
-        )
+        shared_gate_up_raw_tasks = shared_row_blocks * (intermediate_size // _GATE_LOGICAL_N)
         # H may have a 128-wide tail (H % 256 != 0): it is one more Down tile, whose out-of-range
         # half the TMA loads zero-fill and the TMA stores clip.
         shared_down_raw_tasks = shared_row_blocks * _ceil_div_i32(shared_hidden_size, Int32(MLP_TILE_COLUMNS))
-        minibatch_gate_up_raw_tasks = minibatch_row_blocks * (
-            intermediate_size // _GATE_LOGICAL_N
-        )
-        minibatch_down_raw_tasks = minibatch_row_blocks * _ceil_div_i32(
-            routed_hidden_size, Int32(MLP_TILE_COLUMNS)
-        )
-        shared_gate_up_tasks = _ceil_div_i32(
-            shared_gate_up_raw_tasks, Int32(FUSED_GATE_UP_TASK_GROUP_SIZE)
-        )
-        shared_down_tasks = _ceil_div_i32(
-            shared_down_raw_tasks, Int32(FUSED_DOWN_TASK_GROUP_SIZE)
-        )
-        minibatch_gate_up_tasks = _ceil_div_i32(
-            minibatch_gate_up_raw_tasks, Int32(FUSED_GATE_UP_TASK_GROUP_SIZE)
-        )
-        minibatch_down_tasks = _ceil_div_i32(
-            minibatch_down_raw_tasks, Int32(FUSED_DOWN_TASK_GROUP_SIZE)
-        )
+        minibatch_gate_up_raw_tasks = minibatch_row_blocks * (intermediate_size // _GATE_LOGICAL_N)
+        minibatch_down_raw_tasks = minibatch_row_blocks * _ceil_div_i32(routed_hidden_size, Int32(MLP_TILE_COLUMNS))
+        shared_gate_up_tasks = _ceil_div_i32(shared_gate_up_raw_tasks, Int32(FUSED_GATE_UP_TASK_GROUP_SIZE))
+        shared_down_tasks = _ceil_div_i32(shared_down_raw_tasks, Int32(FUSED_DOWN_TASK_GROUP_SIZE))
+        minibatch_gate_up_tasks = _ceil_div_i32(minibatch_gate_up_raw_tasks, Int32(FUSED_GATE_UP_TASK_GROUP_SIZE))
+        minibatch_down_tasks = _ceil_div_i32(minibatch_down_raw_tasks, Int32(FUSED_DOWN_TASK_GROUP_SIZE))
         shared_tasks = shared_gate_up_tasks + shared_down_tasks
         minibatch_tasks = minibatch_gate_up_tasks + minibatch_down_tasks
         # Per-chain tile geometry, derived once per launch from the two runtime hidden extents (the
@@ -887,13 +897,10 @@ class _PersistentBf16FwdMega:
         shared_column_blocks = _ceil_div_i32(shared_hidden_size, Int32(MLP_TILE_COLUMNS))
         routed_k_tiles = routed_hidden_size // Int32(_GATE_TILE_K)
         routed_column_blocks = _ceil_div_i32(routed_hidden_size, Int32(MLP_TILE_COLUMNS))
-        routed_comm_tile_columns = _fwd_dynamic_task_stream.column_blocks(routed_hidden_size,
-                                                                          self.comm_tile_shape.columns)
+        routed_comm_tile_columns = _fwd_dynamic_task_stream.column_blocks(routed_hidden_size, self.comm_tile_shape.columns)
         comm_clusters = num_comm_sms // CLUSTER_SIZE
         capacity_minibatches = _ceil_div_i32(schedule_capacity, minibatch_size)
-        capacity_clusters = (
-            comm_clusters + shared_tasks + capacity_minibatches * minibatch_tasks
-        )
+        capacity_clusters = comm_clusters + shared_tasks + capacity_minibatches * minibatch_tasks
         if cutlass.const_expr(self.shared_fc1_only):
             # The task table ends after the shared FC1 tasks and the grid is exactly those clusters: no
             # communication cluster, no shared Down, no routed minibatch.  The host passes a routed token count
@@ -979,29 +986,23 @@ class _PersistentBf16FwdMega:
                 collective.tiled_mma,
                 collective.cluster_layout_vmnk.shape,
             )
-            tma_atom_d_shared_gate, tma_tensor_d_shared_gate = (
-                collective._make_tma_epi_atoms_and_tensors(
-                    gate_shared,
-                    collective.epi_smem_layout_staged,
-                    collective.epi_tile,
-                    op_type="store",
-                )
+            tma_atom_d_shared_gate, tma_tensor_d_shared_gate = collective._make_tma_epi_atoms_and_tensors(
+                gate_shared,
+                collective.epi_smem_layout_staged,
+                collective.epi_tile,
+                op_type="store",
             )
-            tma_atom_d_shared_up, tma_tensor_d_shared_up = (
-                collective._make_tma_epi_atoms_and_tensors(
-                    up_shared,
-                    collective.epi_smem_layout_staged,
-                    collective.epi_tile,
-                    op_type="store",
-                )
+            tma_atom_d_shared_up, tma_tensor_d_shared_up = collective._make_tma_epi_atoms_and_tensors(
+                up_shared,
+                collective.epi_smem_layout_staged,
+                collective.epi_tile,
+                op_type="store",
             )
-            tma_atom_d_shared_hidden, tma_tensor_d_shared_hidden = (
-                collective._make_tma_epi_atoms_and_tensors(
-                    hidden_shared,
-                    collective.epi_smem_layout_staged,
-                    collective.epi_tile,
-                    op_type="store",
-                )
+            tma_atom_d_shared_hidden, tma_tensor_d_shared_hidden = collective._make_tma_epi_atoms_and_tensors(
+                hidden_shared,
+                collective.epi_smem_layout_staged,
+                collective.epi_tile,
+                op_type="store",
             )
         tma_atom_a_shared_down = tma_tensor_a_shared_down = None
         tma_atom_b_shared_down = tma_tensor_b_shared_down = None
@@ -1029,13 +1030,11 @@ class _PersistentBf16FwdMega:
                 collective.tiled_mma,
                 collective.cluster_layout_vmnk.shape,
             )
-            tma_atom_d_shared_down, tma_tensor_d_shared_down = (
-                collective._make_tma_epi_atoms_and_tensors(
-                    y_shared,
-                    collective.epi_smem_layout_staged,
-                    collective.epi_tile,
-                    op_type="store",
-                )
+            tma_atom_d_shared_down, tma_tensor_d_shared_down = collective._make_tma_epi_atoms_and_tensors(
+                y_shared,
+                collective.epi_smem_layout_staged,
+                collective.epi_tile,
+                op_type="store",
             )
         # Routed Gate/Up (swap-AB): operand A of each CTA is [Gate 64 rows | Up 64 rows] of its 64
         # features, loaded as two 64-row boxes from the two weight tensors into the halves of the A
@@ -1057,15 +1056,12 @@ class _PersistentBf16FwdMega:
         tma_atom_d_routed_hidden = tma_tensor_d_routed_hidden = None
         tma_atom_d_routed_down = tma_tensor_d_routed_down = None
         if cutlass.const_expr(not self.shared_fc1_only):
-            swap_half_layout = cute.make_composed_layout(
-                a_smem_layout.inner, 0, cute.make_layout((_SWAP_HALF, _GATE_TILE_K), stride=(_GATE_TILE_K, 1)))
+            swap_half_layout = cute.make_composed_layout(a_smem_layout.inner, 0, cute.make_layout((_SWAP_HALF, _GATE_TILE_K), stride=(_GATE_TILE_K, 1)))
             gate_atom_source = routed_gate_weights
             up_atom_source = routed_up_weights
             down_atom_source = routed_down_weights
-            tma_atom_routed_gate, tma_tensor_routed_gate = cpasync.make_tiled_tma_atom(
-                a_op, gate_atom_source, swap_half_layout, (_SWAP_HALF, _GATE_TILE_K))
-            tma_atom_routed_up, tma_tensor_routed_up = cpasync.make_tiled_tma_atom(
-                a_op, up_atom_source, swap_half_layout, (_SWAP_HALF, _GATE_TILE_K))
+            tma_atom_routed_gate, tma_tensor_routed_gate = cpasync.make_tiled_tma_atom(a_op, gate_atom_source, swap_half_layout, (_SWAP_HALF, _GATE_TILE_K))
+            tma_atom_routed_up, tma_tensor_routed_up = cpasync.make_tiled_tma_atom(a_op, up_atom_source, swap_half_layout, (_SWAP_HALF, _GATE_TILE_K))
             (
                 tma_atom_b_routed_gate_up,
                 tma_tensor_b_routed_gate_up,
@@ -1106,11 +1102,14 @@ class _PersistentBf16FwdMega:
             # features contiguous, 128 features x 32 tokens per store.
             swap_context_layout = cute.make_layout((_SWAP_EPI_ROWS, _SWAP_HALF), stride=(_SWAP_HALF, 1))
             tma_atom_d_routed_gate, tma_tensor_d_routed_gate = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), gate_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF))
+                cpasync.CopyBulkTensorTileS2GOp(), gate_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF)
+            )
             tma_atom_d_routed_up, tma_tensor_d_routed_up = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), up_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF))
+                cpasync.CopyBulkTensorTileS2GOp(), up_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF)
+            )
             tma_atom_d_routed_hidden, tma_tensor_d_routed_hidden = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(), hidden_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF))
+                cpasync.CopyBulkTensorTileS2GOp(), hidden_routed, swap_context_layout, (_SWAP_EPI_ROWS, _SWAP_HALF)
+            )
             if cutlass.const_expr(not self.epilogue_combine):
                 y_routed_features_major = cute.make_tensor(y_routed.iterator, cute.select(y_routed.layout, mode=[1, 0]))
                 tma_atom_d_routed_down, tma_tensor_d_routed_down = collective._make_tma_epi_atoms_and_tensors(
@@ -1119,10 +1118,9 @@ class _PersistentBf16FwdMega:
                     collective.epi_tile,
                     op_type="store",
                 )
-        collective.num_tma_load_bytes = (
-            cute.size_in_bytes(BFloat16, a_smem_layout)
-            + cute.size_in_bytes(BFloat16, b_smem_layout)
-        ) * cute.size(collective.tiled_mma.thr_id.shape)
+        collective.num_tma_load_bytes = (cute.size_in_bytes(BFloat16, a_smem_layout) + cute.size_in_bytes(BFloat16, b_smem_layout)) * cute.size(
+            collective.tiled_mma.thr_id.shape
+        )
         scheduler_params = utils.ClcDynamicPersistentTileSchedulerParams(
             (capacity_clusters * CLUSTER_SIZE, 1, 1),
             CLUSTER_SHAPE,
@@ -1139,13 +1137,16 @@ class _PersistentBf16FwdMega:
             kernel_situ_beta2 = situ_beta2
         if cutlass.const_expr(self.split_weights and not self.shared_fc1_only):
             descriptors = cute.make_ptr(
-                cutlass.Uint8, routed_descriptors.iterator.toint(), cute.AddressSpace.gmem,
-                assumed_align=routed_descriptors_pkg.BYTES_PER_DESCRIPTOR)
+                cutlass.Uint8, routed_descriptors.iterator.toint(), cute.AddressSpace.gmem, assumed_align=routed_descriptors_pkg.BYTES_PER_DESCRIPTOR
+            )
             if build_descriptors != Int32(0):
                 routed_descriptors_pkg.build_routed_descriptors(
                     (tma_atom_routed_gate, tma_atom_routed_up, tma_atom_a_routed_down),
-                    routed_storage_tables, descriptors,
-                    Int32(cute.size(routed_storage_tables.shape[1])), stream)
+                    routed_storage_tables,
+                    descriptors,
+                    Int32(cute.size(routed_storage_tables.shape[1])),
+                    stream,
+                )
         self.kernel(
             collective.tiled_mma,
             tma_atom_a_shared_gate_up,
@@ -1271,10 +1272,7 @@ class _PersistentBf16FwdMega:
                 num_macrobatches = _ceil_div_i32(num_tokens, Int32(macrobatch_size))
                 true_minibatches = _ceil_div_i32(num_tokens, Int32(minibatch_size))
                 minibatches_per_macro = Int32(macrobatch_size // minibatch_size)
-                last_macro_minibatches = (
-                    true_minibatches
-                    - (num_macrobatches - Int32(1)) * minibatches_per_macro
-                )
+                last_macro_minibatches = true_minibatches - (num_macrobatches - Int32(1)) * minibatches_per_macro
                 # With several macrobatches the minibatches of a macrobatch go from the last to the first: the
                 # communication stream pairs the pushes of (m, j) with the pulls of (m - 1, j) on the same ring
                 # position, and the last minibatch's ring position is the first one the Down frees
@@ -1286,9 +1284,7 @@ class _PersistentBf16FwdMega:
                         minibatch = last_macro_minibatches - Int32(1) - ordered_minibatch
                 else:
                     index = ordered_minibatch - last_macro_minibatches
-                    macrobatch = (
-                        num_macrobatches - Int32(2) - index // minibatches_per_macro
-                    )
+                    macrobatch = num_macrobatches - Int32(2) - index // minibatches_per_macro
                     minibatch = minibatches_per_macro - Int32(1) - index % minibatches_per_macro
 
                 kind = Int32(2)
@@ -1421,10 +1417,7 @@ class _PersistentBf16FwdMega:
                 valid_tile = Int32(1)
                 expert_index = Int32(0)
                 input_ready_index = tile_coord_m
-                input_ready_required = Int32(
-                    (MLP_TILE_ROWS // SWIGLU_TILE_ROWS)
-                    * (intermediate_size // SWIGLU_TILE_COLUMNS)
-                )
+                input_ready_required = Int32((MLP_TILE_ROWS // SWIGLU_TILE_ROWS) * (intermediate_size // SWIGLU_TILE_COLUMNS))
                 k_tile_count = intermediate_size // Int32(_GATE_TILE_K)
         return (
             valid_tile,
@@ -1466,9 +1459,7 @@ class _PersistentBf16FwdMega:
         routed_column_blocks: Int32,
         routed_comm_tile_columns: Int32,
         intermediate_size: Int32,
-    ) -> tuple[
-        Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32
-    ]:
+    ) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
         """Decode one CLC work item into the task-info record (TASK_INFO_FIELDS order).
 
         ``active`` is 1 for a valid response naming a true compute cluster; a valid response past
@@ -1550,9 +1541,7 @@ class _PersistentBf16FwdMega:
             )
             if valid_tile != Int32(0):
                 if cutlass.const_expr(not self.shared_fc1_only):
-                    tile_valid_rows = _swapab_fwd.tile_valid_rows(
-                        valid_tokens_per_expert[expert_index], expert_row_offset
-                    )
+                    tile_valid_rows = _swapab_fwd.tile_valid_rows(valid_tokens_per_expert[expert_index], expert_row_offset)
         return (
             active,
             needs_drain,
@@ -1629,9 +1618,7 @@ class _PersistentBf16FwdMega:
             column_bytes = Int64(tile_coord_n * Int32(MLP_TILE_COLUMNS) + cta_rank * Int32(_GATE_CTA_M)) * Int64(2)
             if ptr_peer_rank >= Int32(0):
                 ptr_destination = (
-                    _peer_address(combine_peer_table, ptr_peer_rank)
-                    + Int64(schedule_peer_token_idx[ptr_schedule_row]) * routed_row_bytes
-                    + column_bytes
+                    _peer_address(combine_peer_table, ptr_peer_rank) + Int64(schedule_peer_token_idx[ptr_schedule_row]) * routed_row_bytes + column_bytes
                 )
             if cutlass.const_expr(self.has_tail):
                 # The tail tile (H % 256 == 128) has valid features in CTA 0 only.  CTA 1's 128 features lie past H:
@@ -1647,8 +1634,15 @@ class _PersistentBf16FwdMega:
         for epi_idx in cutlass.range_constexpr(_GATE_EPILOGUE_SUBTILES):
             epi_coord = epi_tile_layout.get_hier_coord(epi_idx)
             self.collective.epi_load_acc_subtile(
-                swap_copy_t2r, swap_copy_r2s, swap_tTR_tAcc, swap_tTR_rAcc, swap_tRS_rD, epi_coord, acc_pipeline,
-                acc_consumer_state, _GATE_EPILOGUE_SUBTILES - 1,
+                swap_copy_t2r,
+                swap_copy_r2s,
+                swap_tTR_tAcc,
+                swap_tTR_rAcc,
+                swap_tRS_rD,
+                epi_coord,
+                acc_pipeline,
+                acc_consumer_state,
+                _GATE_EPILOGUE_SUBTILES - 1,
             )
             if Int32(epi_idx * _SWAP_EPI_ROWS) < tile_n:
                 epi_buffer = epi_idx % _GATE_D_STAGES
@@ -1660,18 +1654,16 @@ class _PersistentBf16FwdMega:
                 for row_pass in cutlass.range_constexpr(_SWAP_EPI_ROWS // _EPI_ROWS_PER_PASS):
                     local_row = thread // Int32(_EPI_CHUNKS_PER_ROW) + Int32(row_pass * _EPI_ROWS_PER_PASS)
                     send_row = Int32(epi_idx * _SWAP_EPI_ROWS) + local_row
-                    send_destination = ((Int64(epi_row_ptrs[2 * send_row + Int32(1)]) << Int64(32))
-                                        | (Int64(epi_row_ptrs[2 * send_row]) & Int64(0xFFFFFFFF)))
+                    send_destination = (Int64(epi_row_ptrs[2 * send_row + Int32(1)]) << Int64(32)) | (Int64(epi_row_ptrs[2 * send_row]) & Int64(0xFFFFFFFF))
                     if send_destination != Int64(0):
                         value = cute.arch.load(
-                            cute.recast_ptr(
-                                (epi_stage + local_row * Int32(_EPI_ROW_STRIDE) + chunk * Int32(16)).align(min_align=16),
-                                dtype=Uint32),
-                            ir.VectorType.get([4], Uint32.mlir_type), ss="cta")
+                            cute.recast_ptr((epi_stage + local_row * Int32(_EPI_ROW_STRIDE) + chunk * Int32(16)).align(min_align=16), dtype=Uint32),
+                            ir.VectorType.get([4], Uint32.mlir_type),
+                            ss="cta",
+                        )
                         cute.arch.store(
-                            cute.make_ptr(Uint32, send_destination + Int64(chunk) * Int64(16), cute.AddressSpace.gmem,
-                                          assumed_align=16),
-                            value, cop="cg")
+                            cute.make_ptr(Uint32, send_destination + Int64(chunk) * Int64(16), cute.AddressSpace.gmem, assumed_align=16), value, cop="cg"
+                        )
 
     @cute.jit
     def _drain_clc_capacity_tail(
@@ -1699,9 +1691,7 @@ class _PersistentBf16FwdMega:
             if cute.arch.lane_idx() == Int32(0):
                 full_bar = clc_drain_pipeline.sync_object_full.get_barrier(warp)
                 empty_bar = clc_drain_pipeline.sync_object_empty.get_barrier(warp)
-                response = (drain_responses + warp * Int32(CLC_RESPONSE_BYTES // 4)).align(
-                    min_align=CLC_RESPONSE_BYTES
-                )
+                response = (drain_responses + warp * Int32(CLC_RESPONSE_BYTES // 4)).align(min_align=CLC_RESPONSE_BYTES)
                 full_phase = Int32(0)
                 empty_phase = Int32(0)
                 cute.arch.mbarrier_arrive_and_expect_tx(full_bar, Int32(CLC_RESPONSE_BYTES))
@@ -1715,9 +1705,7 @@ class _PersistentBf16FwdMega:
                     # The generic-proxy read of the response must be ordered before the
                     # next async-proxy CLC write into it.
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    clc_drain_pipeline.sync_object_empty.arrive(
-                        warp, clc_drain_pipeline.consumer_mask
-                    )
+                    clc_drain_pipeline.sync_object_empty.arrive(warp, clc_drain_pipeline.consumer_mask)
                     if cta_rank == Int32(0):
                         _mbar_backoff_wait(empty_bar, empty_phase)
                         empty_phase = empty_phase ^ Int32(1)
@@ -1854,11 +1842,7 @@ class _PersistentBf16FwdMega:
         # CuTe DSL staged conditionals cannot contain early returns, so capacity
         # clusters are masked below and reclaimed by the explicit CLC drain.
         true_minibatches = _ceil_div_i32(num_tokens, Int32(minibatch_size))
-        true_clusters = (
-            Int32(comm_clusters)
-            + Int32(shared_tasks)
-            + true_minibatches * Int32(minibatch_tasks)
-        )
+        true_clusters = Int32(comm_clusters) + Int32(shared_tasks) + true_minibatches * Int32(minibatch_tasks)
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(_PersistentSharedStorage)
@@ -1869,23 +1853,33 @@ class _PersistentBf16FwdMega:
         comm_arena = storage.arena.data_ptr()
         clc_response_ptr = storage.clc_response.data_ptr()
         # Per-CTA shared cu_end table for the compile-time decode method (no-op for LINEAR_SCAN).
-        s_expert_cu_end = cute.make_tensor(
-            storage.expert_cu_end.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP)
-        )
+        s_expert_cu_end = cute.make_tensor(storage.expert_cu_end.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP))
         expert_stride = Int32(0)
         expert_groups = Int32(0)
         if cutlass.const_expr(not self.shared_fc1_only):
             if cluster_index < Int32(comm_clusters):
                 _fwd_dynamic_task_stream.ForwardStream(self.has_tail, self.epilogue_combine, self.comm_tile_shape).run(
-                    x_peer_table, combine_peer_table, schedule_peer_rank, schedule_peer_token_idx, x_routed, y_routed,
-                    x_routed_ready, y_routed_ready, y_routed_done, comm_arena, comm_mbarriers, num_tokens,
-                    Int32(macrobatch_size), Int32(minibatch_size), Int32(x_routed.shape[1]), Int32(topk),
-                    cluster_index * Int32(CLUSTER_SIZE) + cta_rank, Int32(num_comm_sms),
+                    x_peer_table,
+                    combine_peer_table,
+                    schedule_peer_rank,
+                    schedule_peer_token_idx,
+                    x_routed,
+                    y_routed,
+                    x_routed_ready,
+                    y_routed_ready,
+                    y_routed_done,
+                    comm_arena,
+                    comm_mbarriers,
+                    num_tokens,
+                    Int32(macrobatch_size),
+                    Int32(minibatch_size),
+                    Int32(x_routed.shape[1]),
+                    Int32(topk),
+                    cluster_index * Int32(CLUSTER_SIZE) + cta_rank,
+                    Int32(num_comm_sms),
                 )
             else:
-                expert_stride, expert_groups = _build_expert_cu_end(
-                    tokens_per_expert, s_expert_cu_end, self.task_decode, thread
-                )
+                expert_stride, expert_groups = _build_expert_cu_end(tokens_per_expert, s_expert_cu_end, self.task_decode, thread)
 
         # No staged early return: the sentinel role WARPS_PER_CTA matches none of the
         # compute role predicates below, so only true compute clusters enter their
@@ -1925,13 +1919,11 @@ class _PersistentBf16FwdMega:
         # alternating sets of (Gate, Up, Hidden).
         sA_gate = cute.make_tensor(
             cute.recast_ptr(arena, a_smem_layout.inner, dtype=BFloat16),
-            cute.make_layout((_SWAP_HALF, _GATE_TILE_K, _GATE_AB_STAGES),
-                             stride=(_GATE_TILE_K, 1, _GATE_CTA_M * _GATE_TILE_K)),
+            cute.make_layout((_SWAP_HALF, _GATE_TILE_K, _GATE_AB_STAGES), stride=(_GATE_TILE_K, 1, _GATE_CTA_M * _GATE_TILE_K)),
         )
         sA_up = cute.make_tensor(
             cute.recast_ptr(arena + _SWAP_HALF * _GATE_TILE_K * 2, a_smem_layout.inner, dtype=BFloat16),
-            cute.make_layout((_SWAP_HALF, _GATE_TILE_K, _GATE_AB_STAGES),
-                             stride=(_GATE_TILE_K, 1, _GATE_CTA_M * _GATE_TILE_K)),
+            cute.make_layout((_SWAP_HALF, _GATE_TILE_K, _GATE_AB_STAGES), stride=(_GATE_TILE_K, 1, _GATE_CTA_M * _GATE_TILE_K)),
         )
         a_ring_base = Int32(arena.toint())
         b_ring_base = a_ring_base + Int32(GEMM_A_BYTES)
@@ -1943,8 +1935,7 @@ class _PersistentBf16FwdMega:
         )
         sCT = cute.make_tensor(
             cute.recast_ptr(arena + GEMM_A_BYTES + GEMM_B_BYTES, dtype=BFloat16),
-            cute.make_layout((_SWAP_EPI_ROWS, _SWAP_HALF, 2 * _GATE_D_STAGES),
-                             stride=(_SWAP_HALF, 1, _SWAP_EPI_ROWS * _SWAP_HALF)),
+            cute.make_layout((_SWAP_EPI_ROWS, _SWAP_HALF, 2 * _GATE_D_STAGES), stride=(_SWAP_HALF, 1, _SWAP_EPI_ROWS * _SWAP_HALF)),
         )
         ab_pipeline = PipelineTmaUmma.create(
             num_stages=_GATE_AB_STAGES,
@@ -2008,15 +1999,11 @@ class _PersistentBf16FwdMega:
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, TASK_INFO_CONSUMER_WARPS),
             defer_sync=True,
         )
-        s_task_info = cute.make_tensor(
-            storage.task_info.data_ptr(), cute.make_layout(TASK_INFO_STAGES * TASK_INFO_WORDS)
-        )
+        s_task_info = cute.make_tensor(storage.task_info.data_ptr(), cute.make_layout(TASK_INFO_STAGES * TASK_INFO_WORDS))
         s_task_taken = cute.make_tensor(storage.task_info_taken.data_ptr(), cute.make_layout(WARPS_PER_CTA))
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierGemm.TmemPtr),
-            num_threads=(
-                (len(self.collective.epilog_warp_id) + 1) * cute.arch.WARP_SIZE
-            ),
+            num_threads=((len(self.collective.epilog_warp_id) + 1) * cute.arch.WARP_SIZE),
         )
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buffer.ptr,
@@ -2049,9 +2036,8 @@ class _PersistentBf16FwdMega:
                 routed_experts = Int32(cute.size(tokens_per_expert.shape))
                 for operand in cutlass.range_constexpr(3):
                     routed_descriptors_pkg.acquire_descriptors(
-                        routed_descriptors_pkg.operand_descriptors(
-                            routed_descriptors, routed_experts, operand),
-                        routed_experts)
+                        routed_descriptors_pkg.operand_descriptors(routed_descriptors, routed_experts, operand), routed_experts
+                    )
             task_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer,
                 TASK_INFO_STAGES,
@@ -2189,11 +2175,11 @@ class _PersistentBf16FwdMega:
                             if cutlass.const_expr(self.split_weights):
                                 routed_experts = Int32(cute.size(tokens_per_expert.shape))
                                 gate_desc = routed_descriptors_pkg.descriptor_argument(
-                                    routed_descriptors_pkg.operand_descriptors(
-                                        routed_descriptors, routed_experts, 0), expert_index)
+                                    routed_descriptors_pkg.operand_descriptors(routed_descriptors, routed_experts, 0), expert_index
+                                )
                                 up_desc = routed_descriptors_pkg.descriptor_argument(
-                                    routed_descriptors_pkg.operand_descriptors(
-                                        routed_descriptors, routed_experts, 1), expert_index)
+                                    routed_descriptors_pkg.operand_descriptors(routed_descriptors, routed_experts, 1), expert_index
+                                )
                             else:
                                 gate_source = routed_gate_weights[None, None, expert_index]
                                 up_source = routed_up_weights[None, None, expert_index]
@@ -2213,14 +2199,9 @@ class _PersistentBf16FwdMega:
                                 cute.select(self.collective.mma_tiler, [1, 2]),
                                 (tile_coord_m, None),
                             )
-                            copy_A_gate = _make_tma_block_load_fn(
-                                tma_atom_routed_gate, src_tensor=gA_gate, dst_tensor=sA_gate,
-                                tma_desc_ptr=gate_desc)
-                            copy_A_up = _make_tma_block_load_fn(
-                                tma_atom_routed_up, src_tensor=gA_up, dst_tensor=sA_up,
-                                tma_desc_ptr=up_desc)
-                            copy_B_x = _make_tma_block_load_fn(
-                                tma_atom_b_routed_gate_up, src_tensor=thr_mma.partition_B(gB_x), dst_tensor=sB)
+                            copy_A_gate = _make_tma_block_load_fn(tma_atom_routed_gate, src_tensor=gA_gate, dst_tensor=sA_gate, tma_desc_ptr=gate_desc)
+                            copy_A_up = _make_tma_block_load_fn(tma_atom_routed_up, src_tensor=gA_up, dst_tensor=sA_up, tma_desc_ptr=up_desc)
+                            copy_B_x = _make_tma_block_load_fn(tma_atom_b_routed_gate_up, src_tensor=thr_mma.partition_B(gB_x), dst_tensor=sB)
                             ab_producer_state = self.collective.load_tma(
                                 ab_pipeline,
                                 ab_producer_state,
@@ -2232,9 +2213,8 @@ class _PersistentBf16FwdMega:
                             down_desc = None
                             if cutlass.const_expr(self.split_weights):
                                 down_desc = routed_descriptors_pkg.descriptor_argument(
-                                    routed_descriptors_pkg.operand_descriptors(
-                                        routed_descriptors, Int32(cute.size(tokens_per_expert.shape)),
-                                        2), expert_index)
+                                    routed_descriptors_pkg.operand_descriptors(routed_descriptors, Int32(cute.size(tokens_per_expert.shape)), 2), expert_index
+                                )
                             else:
                                 down_source = routed_down_weights[None, None, expert_index]
                             gA_down = cute.local_tile(
@@ -2248,10 +2228,9 @@ class _PersistentBf16FwdMega:
                                 (tile_coord_m, None),
                             )
                             copy_A_down = _make_tma_block_load_fn(
-                                tma_atom_a_routed_down, src_tensor=thr_mma.partition_A(gA_down), dst_tensor=sA,
-                                tma_desc_ptr=down_desc)
-                            copy_B_down = _make_tma_block_load_fn(
-                                tma_atom_b_routed_down, src_tensor=thr_mma.partition_B(gB_down), dst_tensor=sB)
+                                tma_atom_a_routed_down, src_tensor=thr_mma.partition_A(gA_down), dst_tensor=sA, tma_desc_ptr=down_desc
+                            )
+                            copy_B_down = _make_tma_block_load_fn(tma_atom_b_routed_down, src_tensor=thr_mma.partition_B(gB_down), dst_tensor=sB)
                             ab_producer_state = self.collective.load_tma(
                                 ab_pipeline,
                                 ab_producer_state,
@@ -2274,11 +2253,11 @@ class _PersistentBf16FwdMega:
                                 if cutlass.const_expr(self.split_weights):
                                     routed_experts = Int32(cute.size(tokens_per_expert.shape))
                                     gate_desc = routed_descriptors_pkg.descriptor_argument(
-                                        routed_descriptors_pkg.operand_descriptors(
-                                            routed_descriptors, routed_experts, 0), expert_index)
+                                        routed_descriptors_pkg.operand_descriptors(routed_descriptors, routed_experts, 0), expert_index
+                                    )
                                     up_desc = routed_descriptors_pkg.descriptor_argument(
-                                        routed_descriptors_pkg.operand_descriptors(
-                                            routed_descriptors, routed_experts, 1), expert_index)
+                                        routed_descriptors_pkg.operand_descriptors(routed_descriptors, routed_experts, 1), expert_index
+                                    )
                                 else:
                                     gate_source = routed_gate_weights[None, None, expert_index]
                                     up_source = routed_up_weights[None, None, expert_index]
@@ -2298,14 +2277,9 @@ class _PersistentBf16FwdMega:
                                     cute.select(self.collective.mma_tiler, [1, 2]),
                                     (tile_coord_m, None),
                                 )
-                                copy_A_gate = _make_tma_block_load_fn(
-                                    tma_atom_routed_gate, src_tensor=gA_gate, dst_tensor=sA_gate,
-                                    tma_desc_ptr=gate_desc)
-                                copy_A_up = _make_tma_block_load_fn(
-                                    tma_atom_routed_up, src_tensor=gA_up, dst_tensor=sA_up,
-                                    tma_desc_ptr=up_desc)
-                                copy_B_x = _make_tma_block_load_fn(
-                                    tma_atom_b_routed_gate_up, src_tensor=thr_mma.partition_B(gB_x), dst_tensor=sB)
+                                copy_A_gate = _make_tma_block_load_fn(tma_atom_routed_gate, src_tensor=gA_gate, dst_tensor=sA_gate, tma_desc_ptr=gate_desc)
+                                copy_A_up = _make_tma_block_load_fn(tma_atom_routed_up, src_tensor=gA_up, dst_tensor=sA_up, tma_desc_ptr=up_desc)
+                                copy_B_x = _make_tma_block_load_fn(tma_atom_b_routed_gate_up, src_tensor=thr_mma.partition_B(gB_x), dst_tensor=sB)
                                 ab_producer_state = self.collective.load_tma(
                                     ab_pipeline,
                                     ab_producer_state,
@@ -2317,9 +2291,9 @@ class _PersistentBf16FwdMega:
                                 down_desc = None
                                 if cutlass.const_expr(self.split_weights):
                                     down_desc = routed_descriptors_pkg.descriptor_argument(
-                                        routed_descriptors_pkg.operand_descriptors(
-                                            routed_descriptors, Int32(cute.size(tokens_per_expert.shape)),
-                                            2), expert_index)
+                                        routed_descriptors_pkg.operand_descriptors(routed_descriptors, Int32(cute.size(tokens_per_expert.shape)), 2),
+                                        expert_index,
+                                    )
                                 else:
                                     down_source = routed_down_weights[None, None, expert_index]
                                 gA_down = cute.local_tile(
@@ -2333,10 +2307,9 @@ class _PersistentBf16FwdMega:
                                     (tile_coord_m, None),
                                 )
                                 copy_A_down = _make_tma_block_load_fn(
-                                    tma_atom_a_routed_down, src_tensor=thr_mma.partition_A(gA_down), dst_tensor=sA,
-                                    tma_desc_ptr=down_desc)
-                                copy_B_down = _make_tma_block_load_fn(
-                                    tma_atom_b_routed_down, src_tensor=thr_mma.partition_B(gB_down), dst_tensor=sB)
+                                    tma_atom_a_routed_down, src_tensor=thr_mma.partition_A(gA_down), dst_tensor=sA, tma_desc_ptr=down_desc
+                                )
+                                copy_B_down = _make_tma_block_load_fn(tma_atom_b_routed_down, src_tensor=thr_mma.partition_B(gB_down), dst_tensor=sB)
                                 ab_producer_state = self.collective.load_tma(
                                     ab_pipeline,
                                     ab_producer_state,
@@ -2456,9 +2429,7 @@ class _PersistentBf16FwdMega:
             tCrA = tiled_mma.make_fragment_A(sA)
             tCrB = tiled_mma.make_fragment_B(sB)
             acc_shape = tiled_mma.partition_shape_C(self.collective.mma_tiler[:2])
-            tCtAcc_fake = tiled_mma.make_fragment_C(
-                cute.append(acc_shape, _GATE_ACC_STAGES)
-            )
+            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, _GATE_ACC_STAGES))
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
             ab_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer,
@@ -2520,17 +2491,35 @@ class _PersistentBf16FwdMega:
                     elif cutlass.const_expr(not self.has_shared):
                         tile_n = _swapab_fwd.mma_n(tile_valid)
                         ab_consumer_state, acc_producer_state = _swapab_fwd.mma_dynamic_n(
-                            ab_pipeline, acc_pipeline, ab_consumer_state, acc_producer_state,
-                            a_ring_base, b_ring_base, GEMM_A_BYTES // _GATE_AB_STAGES,
-                            Int32(tCtAcc.iterator.toint()), k_tile_count, tile_n, is_leader_cta)
+                            ab_pipeline,
+                            acc_pipeline,
+                            ab_consumer_state,
+                            acc_producer_state,
+                            a_ring_base,
+                            b_ring_base,
+                            GEMM_A_BYTES // _GATE_AB_STAGES,
+                            Int32(tCtAcc.iterator.toint()),
+                            k_tile_count,
+                            tile_n,
+                            is_leader_cta,
+                        )
                     else:
                         if kind >= Int32(2):
                             # Routed tiles, swap-AB: raw tcgen05 with N = align16(valid rows of the block).
                             tile_n = _swapab_fwd.mma_n(tile_valid)
                             ab_consumer_state, acc_producer_state = _swapab_fwd.mma_dynamic_n(
-                                ab_pipeline, acc_pipeline, ab_consumer_state, acc_producer_state,
-                                a_ring_base, b_ring_base, GEMM_A_BYTES // _GATE_AB_STAGES,
-                                Int32(tCtAcc.iterator.toint()), k_tile_count, tile_n, is_leader_cta)
+                                ab_pipeline,
+                                acc_pipeline,
+                                ab_consumer_state,
+                                acc_producer_state,
+                                a_ring_base,
+                                b_ring_base,
+                                GEMM_A_BYTES // _GATE_AB_STAGES,
+                                Int32(tCtAcc.iterator.toint()),
+                                k_tile_count,
+                                tile_n,
+                                is_leader_cta,
+                            )
                         else:
                             (
                                 ab_consumer_state,
@@ -2570,17 +2559,13 @@ class _PersistentBf16FwdMega:
             named_barrier_sync_unaligned(tmem_alloc_barrier)  # the allocation is visible to the MMA warp
             acc_tmem_ptr = tmem.retrieve_ptr(self.collective.acc_dtype)
             acc_shape = tiled_mma.partition_shape_C(self.collective.mma_tiler[:2])
-            tCtAcc_fake = tiled_mma.make_fragment_C(
-                cute.append(acc_shape, _GATE_ACC_STAGES)
-            )
+            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, _GATE_ACC_STAGES))
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
-            tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = (
-                self.collective.epilog_tmem_copy_and_partition(
-                    thread,
-                    tCtAcc_base,
-                    epi_tile,
-                    is_two_cta,
-                )
+            tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.collective.epilog_tmem_copy_and_partition(
+                thread,
+                tCtAcc_base,
+                epi_tile,
+                is_two_cta,
             )
             tTR_rD = cute.make_rmem_tensor(
                 tTR_rAcc.shape,
@@ -2594,8 +2579,7 @@ class _PersistentBf16FwdMega:
             swap_copy_r2s = swap_tRS_rD = swap_tRS_sD = swap_rD_bf16 = None
             epi_stage_base = epi_tRS_sD = epi_row_ptrs = routed_row_bytes = None
             if cutlass.const_expr(not self.shared_fc1_only):
-                swap_tTR_cAcc = tiled_copy_t2r.get_slice(thread).partition_D(
-                    cute.flat_divide(cute.make_identity_tensor((_GATE_CTA_M, _GATE_TILE_N)), epi_tile))
+                swap_tTR_cAcc = tiled_copy_t2r.get_slice(thread).partition_D(cute.flat_divide(cute.make_identity_tensor((_GATE_CTA_M, _GATE_TILE_N)), epi_tile))
                 swap_rT = cute.make_rmem_tensor_like(tTR_rAcc, BFloat16)
                 # epilogue_combine only (the default variant builds none of it): the same transposed stmatrix store
                 # into padded staging rows (features contiguous), and the tile's 256 row pointers after them; both
@@ -2604,8 +2588,7 @@ class _PersistentBf16FwdMega:
                     epi_stage_base = arena + _EPI_STAGE_OFFSET
                     epi_staging = cute.make_tensor(
                         cute.recast_ptr(epi_stage_base, dtype=BFloat16),
-                        cute.make_layout((_GATE_CTA_M, _SWAP_EPI_ROWS, _GATE_D_STAGES),
-                                         stride=(1, _EPI_ROW_STRIDE // 2, _EPI_STAGE_BYTES // 2)),
+                        cute.make_layout((_GATE_CTA_M, _SWAP_EPI_ROWS, _GATE_D_STAGES), stride=(1, _EPI_ROW_STRIDE // 2, _EPI_STAGE_BYTES // 2)),
                     )
                     (
                         swap_copy_t2r,
@@ -2614,11 +2597,8 @@ class _PersistentBf16FwdMega:
                         swap_copy_r2s,
                         swap_tRS_rD,
                         epi_tRS_sD,
-                    ) = _swapab_fwd.epilogue_copies(
-                        self.collective.cta_tile_shape_mnk, tCtAcc_base, epi_tile, is_two_cta, epi_staging, thread
-                    )
-                    epi_row_ptrs = cute.make_tensor(cute.recast_ptr(arena + _EPI_PTR_OFFSET, dtype=Int32),
-                                                    cute.make_layout((2 * MLP_TILE_ROWS,)))
+                    ) = _swapab_fwd.epilogue_copies(self.collective.cta_tile_shape_mnk, tCtAcc_base, epi_tile, is_two_cta, epi_staging, thread)
+                    epi_row_ptrs = cute.make_tensor(cute.recast_ptr(arena + _EPI_PTR_OFFSET, dtype=Int32), cute.make_layout((2 * MLP_TILE_ROWS,)))
                     routed_row_bytes = Int64(x_routed.shape[1]) * Int64(2)
                 else:
                     (
@@ -2628,19 +2608,15 @@ class _PersistentBf16FwdMega:
                         swap_copy_r2s,
                         swap_tRS_rD,
                         swap_tRS_sD,
-                    ) = _swapab_fwd.epilogue_copies(
-                        self.collective.cta_tile_shape_mnk, tCtAcc_base, epi_tile, is_two_cta, sDT, thread
-                    )
+                    ) = _swapab_fwd.epilogue_copies(self.collective.cta_tile_shape_mnk, tCtAcc_base, epi_tile, is_two_cta, sDT, thread)
                 swap_rD_bf16 = cute.make_rmem_tensor_like(swap_tRS_rD, BFloat16)
-            tiled_copy_r2s, tRS_rD, tRS_sD = (
-                self.collective.epilog_smem_store_and_partition(
-                    tiled_copy_t2r,
-                    self.collective.d_layout,
-                    self.collective.d_dtype,
-                    tTR_rD,
-                    sD,
-                    thread,
-                )
+            tiled_copy_r2s, tRS_rD, tRS_sD = self.collective.epilog_smem_store_and_partition(
+                tiled_copy_t2r,
+                self.collective.d_layout,
+                self.collective.d_dtype,
+                tTR_rD,
+                sD,
+                thread,
             )
             r_gate_bf16 = r_up_bf16 = rD_bf16 = None
             if cutlass.const_expr(self.has_shared):
@@ -2758,8 +2734,7 @@ class _PersistentBf16FwdMega:
                                         feature = lane_m - is_up * Int32(_SWAP_HALF)
                                         for value in cutlass.range_constexpr(cute.size(swap_rT)):
                                             _, column = sub_coords[value]
-                                            sCT[Int32(column) - Int32(sub * _SWAP_EPI_ROWS), feature,
-                                                Int32(staging) + is_up] = swap_rT[value]
+                                            sCT[Int32(column) - Int32(sub * _SWAP_EPI_ROWS), feature, Int32(staging) + is_up] = swap_rT[value]
                                     named_barrier_sync_unaligned(self.collective.epilogue_barrier)
                                     gate_vec = cute.local_tile(sCT[token_of_thread, None, staging], (16,), (chunk_of_thread,))
                                     up_vec = cute.local_tile(sCT[token_of_thread, None, staging + 1], (16,), (chunk_of_thread,))
@@ -2787,9 +2762,7 @@ class _PersistentBf16FwdMega:
                                                 cutlass.max(up_value, -limit),
                                                 limit,
                                             )
-                                        r_hidden[value] = glu_forward(
-                                            gate_value, up_value, self.is_situ, situ_beta1, situ_beta2
-                                        ).to(BFloat16)
+                                        r_hidden[value] = glu_forward(gate_value, up_value, self.is_situ, situ_beta1, situ_beta2).to(BFloat16)
                                     cute.autovec_copy(r_hidden, hidden_vec)
                                     cute.arch.fence_view_async_shared()
                                     if thread == Int32(0):
@@ -2800,16 +2773,28 @@ class _PersistentBf16FwdMega:
                                         row_tile = tile_coord_m * Int32(_GATE_EPILOGUE_SUBTILES) + Int32(sub)
                                         if save_context != Int32(0):
                                             _swapab_fwd.store_tile(
-                                                tma_atom_d_routed_gate, gate_routed, (_SWAP_EPI_ROWS, _SWAP_HALF),
-                                                (row_tile, feature_tile), sCT[None, None, staging])
+                                                tma_atom_d_routed_gate,
+                                                gate_routed,
+                                                (_SWAP_EPI_ROWS, _SWAP_HALF),
+                                                (row_tile, feature_tile),
+                                                sCT[None, None, staging],
+                                            )
                                             _swapab_fwd.store_tile(
-                                                tma_atom_d_routed_up, up_routed, (_SWAP_EPI_ROWS, _SWAP_HALF),
-                                                (row_tile, feature_tile), sCT[None, None, staging + 1])
+                                                tma_atom_d_routed_up,
+                                                up_routed,
+                                                (_SWAP_EPI_ROWS, _SWAP_HALF),
+                                                (row_tile, feature_tile),
+                                                sCT[None, None, staging + 1],
+                                            )
                                         # Hidden too in a context-saving tile (zeros past N): a backward reads
                                         # the macrobatch-0 Hidden of every padded row.
                                         _swapab_fwd.store_tile(
-                                            tma_atom_d_routed_hidden, hidden_routed, (_SWAP_EPI_ROWS, _SWAP_HALF),
-                                            (row_tile, feature_tile), sCT[None, None, staging + 2])
+                                            tma_atom_d_routed_hidden,
+                                            hidden_routed,
+                                            (_SWAP_EPI_ROWS, _SWAP_HALF),
+                                            (row_tile, feature_tile),
+                                            sCT[None, None, staging + 2],
+                                        )
                                         cute.arch.cp_async_bulk_commit_group()
                             acc_consumer_state.advance()
                             if is_tma_warp:
@@ -2824,11 +2809,33 @@ class _PersistentBf16FwdMega:
                             if cutlass.const_expr(self.epilogue_combine):
                                 # Routed Down with the combine in the epilogue (_routed_down_push_epilogue).
                                 self._routed_down_push_epilogue(
-                                    thread, cta_rank, is_tma_warp, macrobatch, macrobatch_size, tile_coord_m, tile_coord_n,
-                                    output_ready_index, tile_n, epi_tile_layout, swap_copy_t2r, swap_copy_r2s, swap_tTR_tAcc,
-                                    swap_tTR_rAcc, swap_tRS_rD, swap_rD_bf16, epi_tRS_sD, epi_stage_base, epi_row_ptrs,
-                                    routed_row_bytes, acc_pipeline, acc_consumer_state, schedule_peer_rank,
-                                    schedule_peer_token_idx, combine_peer_table, y_routed_ready)
+                                    thread,
+                                    cta_rank,
+                                    is_tma_warp,
+                                    macrobatch,
+                                    macrobatch_size,
+                                    tile_coord_m,
+                                    tile_coord_n,
+                                    output_ready_index,
+                                    tile_n,
+                                    epi_tile_layout,
+                                    swap_copy_t2r,
+                                    swap_copy_r2s,
+                                    swap_tTR_tAcc,
+                                    swap_tTR_rAcc,
+                                    swap_tRS_rD,
+                                    swap_rD_bf16,
+                                    epi_tRS_sD,
+                                    epi_stage_base,
+                                    epi_row_ptrs,
+                                    routed_row_bytes,
+                                    acc_pipeline,
+                                    acc_consumer_state,
+                                    schedule_peer_rank,
+                                    schedule_peer_token_idx,
+                                    combine_peer_table,
+                                    y_routed_ready,
+                                )
                                 acc_consumer_state.advance()
                             else:
                                 # Routed Down, swap-AB: TMEM lanes are this CTA's 128 H features, the columns
@@ -2839,13 +2846,9 @@ class _PersistentBf16FwdMega:
                                 # .trans and is stored by TMA; subtiles at or past N hold padding tokens the
                                 # combine never pushes, so they just load TMEM (the last one releases the
                                 # accumulator).
-                                num_macrobatches = _ceil_div_i32(
-                                    num_tokens, Int32(macrobatch_size)
-                                )
+                                num_macrobatches = _ceil_div_i32(num_tokens, Int32(macrobatch_size))
                                 if macrobatch + Int32(1) < num_macrobatches:
-                                    prior_offset = (macrobatch + Int32(1)) * Int32(
-                                        macrobatch_size
-                                    )
+                                    prior_offset = (macrobatch + Int32(1)) * Int32(macrobatch_size)
                                     prior_rows = cutlass.min(
                                         Int32(macrobatch_size),
                                         num_tokens - prior_offset,
@@ -2858,8 +2861,7 @@ class _PersistentBf16FwdMega:
                                                     _counter_wait_gpu(
                                                         y_routed_done,
                                                         (prior_offset + half_row) // Int32(_GATE_CTA_M),
-                                                        Int32(self.comm_tile_shape.row_tiles(MLP_TILE_ROWS // CLUSTER_SIZE))
-                                                        * routed_comm_tile_columns,
+                                                        Int32(self.comm_tile_shape.row_tiles(MLP_TILE_ROWS // CLUSTER_SIZE)) * routed_comm_tile_columns,
                                                     )
                                     named_barrier_sync_unaligned(self.collective.epilogue_barrier)
                                 for epi_idx in cutlass.range_constexpr(_GATE_EPILOGUE_SUBTILES):
@@ -2887,10 +2889,15 @@ class _PersistentBf16FwdMega:
                                         if is_tma_warp:
                                             if thread == Int32(0):
                                                 _swapab_fwd.store_tile(
-                                                    tma_atom_d_routed_down, y_routed_tma, (_GATE_CTA_M, _SWAP_EPI_ROWS),
-                                                    (tile_coord_n * Int32(CLUSTER_SIZE) + cta_rank,
-                                                     tile_coord_m * Int32(_GATE_EPILOGUE_SUBTILES) + Int32(epi_idx)),
-                                                    sDT[None, None, epi_buffer])
+                                                    tma_atom_d_routed_down,
+                                                    y_routed_tma,
+                                                    (_GATE_CTA_M, _SWAP_EPI_ROWS),
+                                                    (
+                                                        tile_coord_n * Int32(CLUSTER_SIZE) + cta_rank,
+                                                        tile_coord_m * Int32(_GATE_EPILOGUE_SUBTILES) + Int32(epi_idx),
+                                                    ),
+                                                    sDT[None, None, epi_buffer],
+                                                )
                                             epi_store_pipeline.producer_commit()
                                 acc_consumer_state.advance()
                                 if is_tma_warp:
@@ -2909,47 +2916,37 @@ class _PersistentBf16FwdMega:
                                 Int32(0),
                                 Int32(0),
                             )
-                            copy_D_shared_gate, _, _ = (
-                                self.collective.epilog_gmem_copy_and_partition(
-                                    tma_atom_d_shared_gate,
-                                    gate_shared,
-                                    (_GATE_CTA_M, _GATE_LOGICAL_N),
-                                    epi_tile,
-                                    sD,
-                                    fc1_tile_coord,
-                                )
+                            copy_D_shared_gate, _, _ = self.collective.epilog_gmem_copy_and_partition(
+                                tma_atom_d_shared_gate,
+                                gate_shared,
+                                (_GATE_CTA_M, _GATE_LOGICAL_N),
+                                epi_tile,
+                                sD,
+                                fc1_tile_coord,
                             )
-                            copy_D_shared_up, _, _ = (
-                                self.collective.epilog_gmem_copy_and_partition(
-                                    tma_atom_d_shared_up,
-                                    up_shared,
-                                    (_GATE_CTA_M, _GATE_LOGICAL_N),
-                                    epi_tile,
-                                    sD,
-                                    fc1_tile_coord,
-                                )
+                            copy_D_shared_up, _, _ = self.collective.epilog_gmem_copy_and_partition(
+                                tma_atom_d_shared_up,
+                                up_shared,
+                                (_GATE_CTA_M, _GATE_LOGICAL_N),
+                                epi_tile,
+                                sD,
+                                fc1_tile_coord,
                             )
-                            copy_D_shared_hidden, _, _ = (
-                                self.collective.epilog_gmem_copy_and_partition(
-                                    tma_atom_d_shared_hidden,
-                                    hidden_shared,
-                                    (_GATE_CTA_M, _GATE_LOGICAL_N),
-                                    epi_tile,
-                                    sD,
-                                    fc1_tile_coord,
-                                )
+                            copy_D_shared_hidden, _, _ = self.collective.epilog_gmem_copy_and_partition(
+                                tma_atom_d_shared_hidden,
+                                hidden_shared,
+                                (_GATE_CTA_M, _GATE_LOGICAL_N),
+                                epi_tile,
+                                sD,
+                                fc1_tile_coord,
                             )
                             # Shared Gate/Up: TMEM columns 0..127 hold the Gate tile and 128..255 the Up
                             # tile (epilogue subtiles 0..3 and 4..7).  The paired load order keeps TMEM
                             # alive until Up subtile 7, where epi_load_acc_subtile releases it.
                             # The shared expert always stores its Gate / Up context.
-                            for pair in cutlass.range_constexpr(
-                                _GATE_LOGICAL_N // _GATE_EPILOGUE_N
-                            ):
+                            for pair in cutlass.range_constexpr(_GATE_LOGICAL_N // _GATE_EPILOGUE_N):
                                 gate_coord = epi_tile_layout.get_hier_coord(pair)
-                                up_coord = epi_tile_layout.get_hier_coord(
-                                    pair + _GATE_LOGICAL_N // _GATE_EPILOGUE_N
-                                )
+                                up_coord = epi_tile_layout.get_hier_coord(pair + _GATE_LOGICAL_N // _GATE_EPILOGUE_N)
                                 self.collective.epi_load_acc_subtile(
                                     tiled_copy_t2r,
                                     tiled_copy_r2s,
@@ -3013,9 +3010,7 @@ class _PersistentBf16FwdMega:
                                             cutlass.max(up_value, -limit),
                                             limit,
                                         )
-                                    r_hidden[value] = glu_forward(
-                                        gate_value, up_value, self.is_situ, situ_beta1, situ_beta2
-                                    ).to(BFloat16)
+                                    r_hidden[value] = glu_forward(gate_value, up_value, self.is_situ, situ_beta1, situ_beta2).to(BFloat16)
                                 if is_tma_warp:
                                     epi_store_pipeline.producer_acquire()
                                 named_barrier_sync_unaligned(self.collective.epilogue_barrier)
@@ -3046,15 +3041,13 @@ class _PersistentBf16FwdMega:
                                 Int32(0),
                                 Int32(0),
                             )
-                            copy_D_shared_down, _, _ = (
-                                self.collective.epilog_gmem_copy_and_partition(
-                                    tma_atom_d_shared_down,
-                                    y_shared_tma,
-                                    self.collective.cta_tile_shape_mnk[:2],
-                                    epi_tile,
-                                    sD,
-                                    down_tile_coord,
-                                )
+                            copy_D_shared_down, _, _ = self.collective.epilog_gmem_copy_and_partition(
+                                tma_atom_d_shared_down,
+                                y_shared_tma,
+                                self.collective.cta_tile_shape_mnk[:2],
+                                epi_tile,
+                                sD,
+                                down_tile_coord,
                             )
                             # Shared Down keeps the M128xN256 BF16 epilogue.
                             for epi_idx in cutlass.range_constexpr(_GATE_EPILOGUE_SUBTILES):
@@ -3209,9 +3202,7 @@ class _PersistentBf16FwdMega:
                 if active != Int32(0):
                     if cta_rank == Int32(0):
                         clc_pipeline.producer_acquire(clc_producer_state)
-                        scheduler.advance_to_next_work(
-                            clc_pipeline.producer_get_barrier(clc_producer_state)
-                        )
+                        scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer_state))
                         clc_producer_state.advance()
                     clc_pipeline.consumer_wait(clc_consumer_state)
                     next_work = scheduler.get_current_work()
@@ -3405,10 +3396,8 @@ def make_mega_args(
         # One-element placeholders when the routed weights are grouped: the kernel's split path is
         # compiled out, but the ABI is one shape so the executor stays positional.
         # (3, E): the experts are the contiguous mode, so that is the static unit stride.
-        routed_storage_tables=dynamic_tensor(_routed_tables_or_placeholder(
-            routed_storage_tables, state.y_routed_done.device), 1),
-        routed_descriptors=dynamic_tensor(_routed_descriptors_or_placeholder(
-            routed_descriptors, state.y_routed_done.device), 0),
+        routed_storage_tables=dynamic_tensor(_routed_tables_or_placeholder(routed_storage_tables, state.y_routed_done.device), 1),
+        routed_descriptors=dynamic_tensor(_routed_descriptors_or_placeholder(routed_descriptors, state.y_routed_done.device), 0),
         build_descriptors=Int32(build_descriptors),
         up_row_offset=Int32(up_row_offset),
         situ_beta1=Float32(situ_beta[0]),
@@ -3464,10 +3453,19 @@ _BUILD_DESCRIPTORS_SLOT = 30
 MEGA_PER_CALL_SLOTS = tuple(range(2, 28)) + (_BUILD_DESCRIPTORS_SLOT, -1)
 
 
-def prepare_mega_bf16(*args, is_clamped: bool, task_decode: TaskDecode, epilogue_combine: bool = False,
-                      split_weights: bool = False, is_situ: bool = False,
-                      has_shared: bool = True, shared_fc1_only: bool = False, has_tail: bool = False,
-                      comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE, **kwargs):
+def prepare_mega_bf16(
+    *args,
+    is_clamped: bool,
+    task_decode: TaskDecode,
+    epilogue_combine: bool = False,
+    split_weights: bool = False,
+    is_situ: bool = False,
+    has_shared: bool = True,
+    shared_fc1_only: bool = False,
+    has_tail: bool = False,
+    comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+    **kwargs,
+):
     """Compile one kernel variant (clamp mode, task decode, combine placement, weight layout, activation,
     shared expert, shared FC1 alone, tail tiles, communication tile shape) and return the executor; every
     argument stays in the launch ABI."""
@@ -3479,11 +3477,20 @@ def prepare_mega_bf16(*args, is_clamped: bool, task_decode: TaskDecode, epilogue
     if tuple(cute_kwargs) != parameters:
         raise RuntimeError("make_mega_args keys must match __call__ parameters in order")
     return cute.compile(
-        _PersistentBf16FwdMega(is_clamped=is_clamped, task_decode=task_decode, epilogue_combine=epilogue_combine,
-                               split_weights=split_weights, is_situ=is_situ,
-                               has_shared=has_shared, shared_fc1_only=shared_fc1_only, has_tail=has_tail,
-                               comm_tile_shape=comm_tile_shape),
-        **cute_kwargs, options=COMPILE_OPTIONS)
+        _PersistentBf16FwdMega(
+            is_clamped=is_clamped,
+            task_decode=task_decode,
+            epilogue_combine=epilogue_combine,
+            split_weights=split_weights,
+            is_situ=is_situ,
+            has_shared=has_shared,
+            shared_fc1_only=shared_fc1_only,
+            has_tail=has_tail,
+            comm_tile_shape=comm_tile_shape,
+        ),
+        **cute_kwargs,
+        options=COMPILE_OPTIONS,
+    )
 
 
 __all__ = [

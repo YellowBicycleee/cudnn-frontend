@@ -235,10 +235,8 @@ class _Mxfp8Gemm(GemmDefaultSm100):
         assert "3,4,3" in str(a_stage.inner) and "3,4,3" in str(b_stage.inner), (a_stage.inner, b_stage.inner)
         assert cute.size_in_bytes(Float8E4M3FN, a_stage) == AB_STAGE_BYTES
         assert cute.size_in_bytes(Float8E4M3FN, b_stage) == AB_STAGE_BYTES
-        assert cute.size_in_bytes(
-            Float8E8M0FNU, cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))) == SF_TILE_BYTES
-        assert cute.size_in_bytes(
-            Float8E8M0FNU, cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))) == SFB_STAGE_BYTES
+        assert cute.size_in_bytes(Float8E8M0FNU, cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))) == SF_TILE_BYTES
+        assert cute.size_in_bytes(Float8E8M0FNU, cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))) == SFB_STAGE_BYTES
         assert self.a_major_mode == tcgen05.OperandMajorMode.K
         # B may be MN-major (a routed weight in TransformerEngine's native columnwise layout).  Its
         # stage is the same 128 x 128 B tile under the same swizzle, which is why one A/B ring and
@@ -286,11 +284,23 @@ def offset_scale_rows(scales: cute.Tensor, rows: Int32) -> cute.Tensor:
 
 
 @cute.jit
-def make_sf_load_fns(collective, tiled_mma: cute.TiledMma, tiled_mma_sfb: cute.TiledMma,
-                     cluster_layout_vmnk: cute.Layout, cluster_layout_sfb_vmnk: cute.Layout,
-                     sfa_atom: cute.CopyAtom, sfa: cute.Tensor, sfb_atom: cute.CopyAtom, sfb: cute.Tensor,
-                     sSFA: cute.Tensor, sSFB: cute.Tensor, row: Int32, column: Int32, cta_rank: Int32,
-                     sfb_desc_ptr=None):
+def make_sf_load_fns(
+    collective,
+    tiled_mma: cute.TiledMma,
+    tiled_mma_sfb: cute.TiledMma,
+    cluster_layout_vmnk: cute.Layout,
+    cluster_layout_sfb_vmnk: cute.Layout,
+    sfa_atom: cute.CopyAtom,
+    sfa: cute.Tensor,
+    sfb_atom: cute.CopyAtom,
+    sfb: cute.Tensor,
+    sSFA: cute.Tensor,
+    sSFB: cute.Tensor,
+    row: Int32,
+    column: Int32,
+    cta_rank: Int32,
+    sfb_desc_ptr=None,
+):
     """The two scale loads of one routed tile.
 
     SFA: this CTA's 128-row tile to itself (mask ``1 << cta_rank``).  SFB: CTA r loads
@@ -333,16 +343,20 @@ def make_sf_load_fns(collective, tiled_mma: cute.TiledMma, tiled_mma_sfb: cute.T
 
 
 @dsl_user_op
-def _issue_scale_copies(sfa_tmem: Int32, sfb_tmem: Int32, sfa_desc: Int64, sfb_desc: Int64,
-                        empty_barrier: Int32, mask: Int32, *, loc=None, ip=None) -> None:
+def _issue_scale_copies(sfa_tmem: Int32, sfb_tmem: Int32, sfa_desc: Int64, sfb_desc: Int64, empty_barrier: Int32, mask: Int32, *, loc=None, ip=None) -> None:
     """Three scale copies from shared memory to TMEM (``tcgen05.cp``) and the commit to the scale
     stage's empty barrier, issued by one elected lane: SFA, then the two SFB halves (the second
     512 B / 4 columns further)."""
     llvm.inline_asm(
         None,
-        [Int32(sfa_tmem).ir_value(loc=loc, ip=ip), Int32(sfb_tmem).ir_value(loc=loc, ip=ip),
-         Int64(sfa_desc).ir_value(loc=loc, ip=ip), Int64(sfb_desc).ir_value(loc=loc, ip=ip),
-         Int32(empty_barrier).ir_value(loc=loc, ip=ip), Int32(mask).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(sfa_tmem).ir_value(loc=loc, ip=ip),
+            Int32(sfb_tmem).ir_value(loc=loc, ip=ip),
+            Int64(sfa_desc).ir_value(loc=loc, ip=ip),
+            Int64(sfb_desc).ir_value(loc=loc, ip=ip),
+            Int32(empty_barrier).ir_value(loc=loc, ip=ip),
+            Int32(mask).ir_value(loc=loc, ip=ip),
+        ],
         "{\n.reg .pred leader;\n.reg .b32 lane;\n.reg .b64 second;\n.reg .b16 mask;\n"
         "elect.sync lane|leader, 0xffffffff;\n"
         "add.s64 second, $3, 32;\n"
@@ -361,10 +375,21 @@ def _issue_scale_copies(sfa_tmem: Int32, sfb_tmem: Int32, sfa_desc: Int64, sfb_d
 
 
 @dsl_user_op
-def _issue_mma_k_tile(d_tmem: Int32, a_desc: Int64, b_desc: Int64, sfa_tmem: Int32, sfb_tmem: Int32,
-                      accumulate: Int32, empty_barrier: Int32, mask: Int32, *,
-                      idesc: int = UMMA_IDESC, b_k_step: int = B_K_STEP_UNITS,
-                      loc=None, ip=None) -> None:
+def _issue_mma_k_tile(
+    d_tmem: Int32,
+    a_desc: Int64,
+    b_desc: Int64,
+    sfa_tmem: Int32,
+    sfb_tmem: Int32,
+    accumulate: Int32,
+    empty_barrier: Int32,
+    mask: Int32,
+    *,
+    idesc: int = UMMA_IDESC,
+    b_k_step: int = B_K_STEP_UNITS,
+    loc=None,
+    ip=None,
+) -> None:
     """One K tile's four block-scaled MMAs (K 32 each) and the commit to the A/B stage's empty
     barrier, issued by one elected lane.
 
@@ -376,10 +401,16 @@ def _issue_mma_k_tile(d_tmem: Int32, a_desc: Int64, b_desc: Int64, sfa_tmem: Int
     """
     llvm.inline_asm(
         None,
-        [Int32(d_tmem).ir_value(loc=loc, ip=ip), Int64(a_desc).ir_value(loc=loc, ip=ip),
-         Int64(b_desc).ir_value(loc=loc, ip=ip), Int32(sfa_tmem).ir_value(loc=loc, ip=ip),
-         Int32(sfb_tmem).ir_value(loc=loc, ip=ip), Int32(accumulate).ir_value(loc=loc, ip=ip),
-         Int32(empty_barrier).ir_value(loc=loc, ip=ip), Int32(mask).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(d_tmem).ir_value(loc=loc, ip=ip),
+            Int64(a_desc).ir_value(loc=loc, ip=ip),
+            Int64(b_desc).ir_value(loc=loc, ip=ip),
+            Int32(sfa_tmem).ir_value(loc=loc, ip=ip),
+            Int32(sfb_tmem).ir_value(loc=loc, ip=ip),
+            Int32(accumulate).ir_value(loc=loc, ip=ip),
+            Int32(empty_barrier).ir_value(loc=loc, ip=ip),
+            Int32(mask).ir_value(loc=loc, ip=ip),
+        ],
         "{\n.reg .pred leader, first, on;\n.reg .b32 lane, i0, i1, i2, i3, sa1, sa2, sa3, sb1, sb2, sb3;\n"
         ".reg .b64 a1, a2, a3, b1, b2, b3;\n.reg .b16 mask;\n"
         "elect.sync lane|leader, 0xffffffff;\n"
@@ -390,8 +421,7 @@ def _issue_mma_k_tile(d_tmem: Int32, a_desc: Int64, b_desc: Int64, sfa_tmem: Int
         "mov.b32 i0, " + str(idesc) + ";\n"
         "or.b32 i1, i0, 0x20000010;\nor.b32 i2, i0, 0x40000020;\nor.b32 i3, i0, 0x60000030;\n"
         "add.s64 a1, $1, 2;\nadd.s64 a2, $1, 4;\nadd.s64 a3, $1, 6;\n"
-        "add.s64 b1, $2, " + str(b_k_step) + ";\nadd.s64 b2, $2, " + str(2 * b_k_step)
-        + ";\nadd.s64 b3, $2, " + str(3 * b_k_step) + ";\n"
+        "add.s64 b1, $2, " + str(b_k_step) + ";\nadd.s64 b2, $2, " + str(2 * b_k_step) + ";\nadd.s64 b3, $2, " + str(3 * b_k_step) + ";\n"
         "add.u32 sa1, $3, 0x40000000;\nadd.u32 sa2, $3, 0x80000000;\nadd.u32 sa3, $3, 0xC0000000;\n"
         "add.u32 sb1, $4, 0x40000000;\nadd.u32 sb2, $4, 0x80000000;\nadd.u32 sb3, $4, 0xC0000000;\n"
         "cvt.u16.u32 mask, $7;\n"
@@ -421,9 +451,18 @@ def _smem_desc(address: Int32, high: cutlass.Constexpr[int]) -> Int64:
 
 
 @cute.jit
-def mma_blockscaled(ab_pipeline, sf_pipeline, acc_pipeline, ab_state, sf_state, acc_state,
-                    arena: cute.Pointer, acc_tmem: cute.Pointer, k_tiles: Int32,
-                    b_mn_major: cutlass.Constexpr[bool] = False):
+def mma_blockscaled(
+    ab_pipeline,
+    sf_pipeline,
+    acc_pipeline,
+    ab_state,
+    sf_state,
+    acc_state,
+    arena: cute.Pointer,
+    acc_tmem: cute.Pointer,
+    k_tiles: Int32,
+    b_mn_major: cutlass.Constexpr[bool] = False,
+):
     """The mainloop of one routed tile on the leader CTA.
 
     Per K tile: wait the scales, copy them to this stage's TMEM slots and release the
@@ -453,19 +492,27 @@ def mma_blockscaled(ab_pipeline, sf_pipeline, acc_pipeline, ab_state, sf_state, 
         sfa_tmem = d_tmem + Int32(SFA_TMEM_COLUMN) + slot * Int32(SFA_TMEM_STAGE_COLUMNS)
         sfb_tmem = d_tmem + Int32(SFB_TMEM_COLUMN) + slot * Int32(SFB_TMEM_STAGE_COLUMNS)
         _issue_scale_copies(
-            sfa_tmem, sfb_tmem,
+            sfa_tmem,
+            sfb_tmem,
             _smem_desc(sfa_base + slot * Int32(SF_TILE_BYTES), SF_DESC_HIGH),
             _smem_desc(sfb_base + slot * Int32(SFB_STAGE_BYTES), SF_DESC_HIGH),
-            Int32(sf_pipeline.sync_object_empty.get_barrier(slot).toint()), sf_mask)
+            Int32(sf_pipeline.sync_object_empty.get_barrier(slot).toint()),
+            sf_mask,
+        )
         ab_pipeline.consumer_wait(ab_state)
         stage = ab_state.index
         _issue_mma_k_tile(
             d_tmem,
             _smem_desc(a_base + stage * Int32(AB_STAGE_BYTES), AB_DESC_HIGH),
             _smem_desc(b_base + stage * Int32(AB_STAGE_BYTES), AB_DESC_HIGH),
-            sfa_tmem, sfb_tmem, Int32(k_tile != Int32(0)),
-            Int32(ab_pipeline.sync_object_empty.get_barrier(stage).toint()), ab_mask,
-            idesc=idesc, b_k_step=b_k_step)
+            sfa_tmem,
+            sfb_tmem,
+            Int32(k_tile != Int32(0)),
+            Int32(ab_pipeline.sync_object_empty.get_barrier(stage).toint()),
+            ab_mask,
+            idesc=idesc,
+            b_k_step=b_k_step,
+        )
         ab_state.advance()
         sf_state.advance()
     acc_pipeline.producer_commit(acc_state)
@@ -474,14 +521,12 @@ def mma_blockscaled(ab_pipeline, sf_pipeline, acc_pipeline, ab_state, sf_state, 
 
 
 @cute.jit
-def store_tile(atom: cute.CopyAtom, tensor: cute.Tensor, tile_shape: cute.Tile, coord, smem_tile: cute.Tensor,
-               cache_policy=None):
+def store_tile(atom: cute.CopyAtom, tensor: cute.Tensor, tile_shape: cute.Tile, coord, smem_tile: cute.Tensor, cache_policy=None):
     """One shared-memory tile to ``tensor``'s tile ``coord`` (one thread, TMA)."""
     global_tile = cute.local_tile(tensor, tile_shape, coord)
     smem_part, global_part = cpasync.tma_partition(
-        atom, 0, cute.make_layout(1),
-        cute.group_modes(smem_tile, 0, cute.rank(smem_tile)),
-        cute.group_modes(global_tile, 0, cute.rank(global_tile)))
+        atom, 0, cute.make_layout(1), cute.group_modes(smem_tile, 0, cute.rank(smem_tile)), cute.group_modes(global_tile, 0, cute.rank(global_tile))
+    )
     if cutlass.const_expr(cache_policy is None):
         cute.copy(atom, smem_part, global_part)
     else:
@@ -489,11 +534,27 @@ def store_tile(atom: cute.CopyAtom, tensor: cute.Tensor, tile_shape: cute.Tile, 
 
 
 @cute.jit
-def store_acc_mxfp8(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rAcc, tRS_rD, tRS_sD,
-                    copy_D, fp8_atom: cute.CopyAtom, fp8_tensor: cute.Tensor, d_scales: cute.Pointer,
-                    scale_columns: Int32, arena_fp8: cute.Pointer, tile_row: Int32, tile_column: Int32,
-                    acc_pipeline, acc_consumer_state, thread: Int32,
-                    has_tail: cutlass.Constexpr[bool] = True):
+def store_acc_mxfp8(
+    collective,
+    tiled_copy_t2r,
+    tiled_copy_r2s,
+    tTR_tAcc,
+    tTR_rAcc,
+    tRS_rD,
+    tRS_sD,
+    copy_D,
+    fp8_atom: cute.CopyAtom,
+    fp8_tensor: cute.Tensor,
+    d_scales: cute.Pointer,
+    scale_columns: Int32,
+    arena_fp8: cute.Pointer,
+    tile_row: Int32,
+    tile_column: Int32,
+    acc_pipeline,
+    acc_consumer_state,
+    thread: Int32,
+    has_tail: cutlass.Constexpr[bool] = True,
+):
     """The routed Gate / Up epilogue that stores the BF16 tile and its e4m3 quantization.
 
     Each of the eight 32-column subtiles: TMEM -> FP32 -> BF16; the BF16 tile goes out
@@ -508,9 +569,7 @@ def store_acc_mxfp8(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rA
     second scale tile is skipped.  A caller whose I is always a multiple of 256 passes False and
     gets the unguarded store.
     """
-    fp8_tile = cute.make_tensor(
-        cute.recast_ptr(arena_fp8, dtype=Float8E4M3FN),
-        cute.make_layout((CTA_M, EPILOGUE_N), stride=(EPILOGUE_N, 1)))
+    fp8_tile = cute.make_tensor(cute.recast_ptr(arena_fp8, dtype=Float8E4M3FN), cute.make_layout((CTA_M, EPILOGUE_N), stride=(EPILOGUE_N, 1)))
     scale_tiles = arena_fp8 + CTA_M * EPILOGUE_N
     # A row's 32 e4m3 bytes go out as two 16-byte stores.  Rows 4-7 of every eight store
     # their halves in the other order, so a quarter warp's stores cover all 32 banks.
@@ -563,9 +622,14 @@ def store_acc_mxfp8(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rA
         cute.arch.fence_view_async_shared()
         named_barrier_sync_unaligned(epilogue_barrier)
         if thread == Int32(0):
-            store_tile(fp8_atom, fp8_tensor, (CTA_M, EPILOGUE_N),
-                       (tile_row, tile_column * Int32(TILE_N // EPILOGUE_N) + subtile), fp8_tile,
-                       cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+            store_tile(
+                fp8_atom,
+                fp8_tensor,
+                (CTA_M, EPILOGUE_N),
+                (tile_row, tile_column * Int32(TILE_N // EPILOGUE_N) + subtile),
+                fp8_tile,
+                cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST),
+            )
             cute.arch.cp_async_bulk_commit_group()
             if subtile % Int32(4) == Int32(3):
                 column_block = tile_column * Int32(TILE_N // 128) + subtile // Int32(4)
@@ -574,15 +638,17 @@ def store_acc_mxfp8(collective, tiled_copy_t2r, tiled_copy_r2s, tTR_tAcc, tTR_rA
                     # would be the next row's first (a raw 1D store, not a clipped TMA tensor store).
                     if column_block < scale_columns:
                         tma_store_1d_raw(
-                            d_scales.toint()
-                            + (Int64(tile_row) * Int64(scale_columns) + Int64(column_block)) * Int64(SF_TILE_BYTES),
-                            scale_tiles + (subtile // Int32(4)) * Int32(SF_TILE_BYTES), Int32(SF_TILE_BYTES))
+                            d_scales.toint() + (Int64(tile_row) * Int64(scale_columns) + Int64(column_block)) * Int64(SF_TILE_BYTES),
+                            scale_tiles + (subtile // Int32(4)) * Int32(SF_TILE_BYTES),
+                            Int32(SF_TILE_BYTES),
+                        )
                         cute.arch.cp_async_bulk_commit_group()
                 else:
                     tma_store_1d_raw(
-                        d_scales.toint()
-                        + (Int64(tile_row) * Int64(scale_columns) + Int64(column_block)) * Int64(SF_TILE_BYTES),
-                        scale_tiles + (subtile // Int32(4)) * Int32(SF_TILE_BYTES), Int32(SF_TILE_BYTES))
+                        d_scales.toint() + (Int64(tile_row) * Int64(scale_columns) + Int64(column_block)) * Int64(SF_TILE_BYTES),
+                        scale_tiles + (subtile // Int32(4)) * Int32(SF_TILE_BYTES),
+                        Int32(SF_TILE_BYTES),
+                    )
                     cute.arch.cp_async_bulk_commit_group()
     with cute.arch.elect_one():
         acc_pipeline.consumer_release(acc_consumer_state)
@@ -597,9 +663,7 @@ def hidden_t_smem_layout() -> cute.ComposedLayout:
     """The transposed Hidden e4m3 staging tile: 32 rows (Hidden columns) x 128 B (tokens) under the
     128 B swizzle (Swizzle<3,4,3>: 16-byte chunk ``c`` of row ``r`` sits at chunk ``c ^ (r % 8)``), so
     a warp's 32 row writes spread over all banks and the TMA store un-swizzles it."""
-    return cute.make_composed_layout(
-        cute.make_swizzle(3, 4, 3), 0,
-        cute.make_layout((HIDDEN_T_TILE_ROWS, QUANT_TILE), stride=(QUANT_TILE, 1)))
+    return cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((HIDDEN_T_TILE_ROWS, QUANT_TILE), stride=(QUANT_TILE, 1)))
 
 
 @dsl_user_op
@@ -622,8 +686,7 @@ def context_smem_layout() -> cute.ComposedLayout:
     epilogue layout CuTe builds for it (16-byte chunk ``c`` of row ``r`` sits at chunk
     ``c ^ ((r / 2) % 4)``), so eight consecutive rows' 16-byte stores cover all 32 banks and one TMA
     store un-swizzles the tile."""
-    layout = cute.select(cutlass.utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (CTA_M, EPILOGUE_N), 1),
-                         mode=[0, 1])
+    layout = cute.select(cutlass.utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (CTA_M, EPILOGUE_N), 1), mode=[0, 1])
     # Trace time only: _store_bf16_row and the transposed pass's reads hard-code this swizzle (chunk ^ ((r / 2) % 4)).
     assert str(layout.inner) == str(cute.make_swizzle(2, 4, 3)), f"context tile swizzle {layout.inner}, not SW64"
     return layout
@@ -636,9 +699,13 @@ def _store_bf16_row(stage: cute.Pointer, thread: Int32, pairs: cute.Tensor) -> N
     row = stage + thread * Int32(2 * EPILOGUE_N)
     swizzle = (thread >> Int32(1)) & Int32(3)
     for chunk in cutlass.range_constexpr(4):
-        store_shared_v4(row + ((Int32(chunk) ^ swizzle) << Int32(4)),
-                        pairs[4 * chunk].bitcast(Int32), pairs[4 * chunk + 1].bitcast(Int32),
-                        pairs[4 * chunk + 2].bitcast(Int32), pairs[4 * chunk + 3].bitcast(Int32))
+        store_shared_v4(
+            row + ((Int32(chunk) ^ swizzle) << Int32(4)),
+            pairs[4 * chunk].bitcast(Int32),
+            pairs[4 * chunk + 1].bitcast(Int32),
+            pairs[4 * chunk + 2].bitcast(Int32),
+            pairs[4 * chunk + 3].bitcast(Int32),
+        )
 
 
 @cute.jit
@@ -656,13 +723,39 @@ def _store_row_block(row_base: cute.Pointer, swap_half: Int32, payload: cute.Ten
 
 
 @cute.jit
-def _fused_pair(subtile: Int32, release_acc: cutlass.Constexpr[bool], tiled_copy_t2r, tTR_tAcc, tTR_rAcc,
-                epilogue_barrier, acc_pipeline, acc_consumer_state, gate_atom, gate_bf16, up_atom, up_bf16,
-                hidden_atom, hidden_fp8, hidden_t_atom, hidden_t, d_stages: cute.Pointer, tile_row: Int32,
-                tile_column: Int32, is_clamped: cutlass.Constexpr[bool], swiglu_limit: Float32, thread: Int32,
-                scale_words: cute.Tensor, gate_pairs: cute.Tensor, up_pairs: cute.Tensor, hidden_pairs: cute.Tensor,
-                t_pairs: cute.Tensor, payload: cute.Tensor, situ: cutlass.Constexpr[bool] = False,
-                situ_beta1=None, situ_beta2=None) -> None:
+def _fused_pair(
+    subtile: Int32,
+    release_acc: cutlass.Constexpr[bool],
+    tiled_copy_t2r,
+    tTR_tAcc,
+    tTR_rAcc,
+    epilogue_barrier,
+    acc_pipeline,
+    acc_consumer_state,
+    gate_atom,
+    gate_bf16,
+    up_atom,
+    up_bf16,
+    hidden_atom,
+    hidden_fp8,
+    hidden_t_atom,
+    hidden_t,
+    d_stages: cute.Pointer,
+    tile_row: Int32,
+    tile_column: Int32,
+    is_clamped: cutlass.Constexpr[bool],
+    swiglu_limit: Float32,
+    thread: Int32,
+    scale_words: cute.Tensor,
+    gate_pairs: cute.Tensor,
+    up_pairs: cute.Tensor,
+    hidden_pairs: cute.Tensor,
+    t_pairs: cute.Tensor,
+    payload: cute.Tensor,
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+) -> None:
     """One 32-column pair of the fused epilogue: Gate subtile ``subtile`` and Up subtile
     ``subtile + 4`` to BF16, staged and TMA-stored as the BF16 context (the stores read shared memory
     while the SwiGLU runs), then Hidden = SwiGLU of the two BF16 values, quantized in the normal
@@ -711,11 +804,9 @@ def _fused_pair(subtile: Int32, release_acc: cutlass.Constexpr[bool], tiled_copy
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
-        store_tile(gate_atom, gate_bf16, (CTA_M, EPILOGUE_N), (tile_row, column_tile), gate_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(gate_atom, gate_bf16, (CTA_M, EPILOGUE_N), (tile_row, column_tile), gate_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
-        store_tile(up_atom, up_bf16, (CTA_M, EPILOGUE_N), (tile_row, column_tile), up_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(up_atom, up_bf16, (CTA_M, EPILOGUE_N), (tile_row, column_tile), up_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
     # --- Hidden = SwiGLU(Gate BF16, Up BF16) -> BF16, computed on the BF16-rounded values ---
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
@@ -730,8 +821,9 @@ def _fused_pair(subtile: Int32, release_acc: cutlass.Constexpr[bool], tiled_copy
             gate_high = cute.arch.fmin(gate_high, limit)
             up_low = cute.arch.fmin(cute.arch.fmax(up_low, -limit), limit)
             up_high = cute.arch.fmin(cute.arch.fmax(up_high, -limit), limit)
-        hidden_pairs[pair] = cvt_bf16x2(glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2),
-                                        glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2))
+        hidden_pairs[pair] = cvt_bf16x2(
+            glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2), glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2)
+        )
     # Normal layout only: this thread's row, these 32 columns are one block.  The backward with this
     # context reads no forward Hidden in the transposed layout (Wgrad-down's w * Hidden comes from its
     # SwiGLU backward).  The previous pair's Hidden store must have read stage 1 before it is rewritten
@@ -744,21 +836,40 @@ def _fused_pair(subtile: Int32, release_acc: cutlass.Constexpr[bool], tiled_copy
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
-        store_tile(hidden_atom, hidden_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), hidden_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(hidden_atom, hidden_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), hidden_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
 
 
 @cute.jit
-def store_acc_fused_swiglu(collective, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, gate_atom: cute.CopyAtom,
-                           gate_bf16: cute.Tensor, up_atom: cute.CopyAtom, up_bf16: cute.Tensor,
-                           hidden_atom: cute.CopyAtom,
-                           hidden_fp8: cute.Tensor, hidden_scales: cute.Pointer, hidden_t_atom: cute.CopyAtom,
-                           hidden_t: cute.Tensor, hidden_t_scales: cute.Pointer, scale_columns: Int32,
-                           scale_t_columns: Int32, d_stages: cute.Pointer, tile_row: Int32, tile_column: Int32,
-                           is_clamped: cutlass.Constexpr[bool], swiglu_limit: Float32, acc_pipeline,
-                           acc_consumer_state, thread: Int32, situ: cutlass.Constexpr[bool] = False,
-                           situ_beta1=None, situ_beta2=None):
+def store_acc_fused_swiglu(
+    collective,
+    tiled_copy_t2r,
+    tTR_tAcc,
+    tTR_rAcc,
+    gate_atom: cute.CopyAtom,
+    gate_bf16: cute.Tensor,
+    up_atom: cute.CopyAtom,
+    up_bf16: cute.Tensor,
+    hidden_atom: cute.CopyAtom,
+    hidden_fp8: cute.Tensor,
+    hidden_scales: cute.Pointer,
+    hidden_t_atom: cute.CopyAtom,
+    hidden_t: cute.Tensor,
+    hidden_t_scales: cute.Pointer,
+    scale_columns: Int32,
+    scale_t_columns: Int32,
+    d_stages: cute.Pointer,
+    tile_row: Int32,
+    tile_column: Int32,
+    is_clamped: cutlass.Constexpr[bool],
+    swiglu_limit: Float32,
+    acc_pipeline,
+    acc_consumer_state,
+    thread: Int32,
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+):
     """The fused routed Gate/Up + SwiGLU epilogue of the MXFP8 forward.
 
     The accumulator holds this CTA's 128 rows x (Gate 128 columns | Up 128 columns) of one 128-column
@@ -786,16 +897,72 @@ def store_acc_fused_swiglu(collective, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, gate_
     # unroll=1: one copy of the pair body for pairs 0-2, a second for the last pair,
     # which releases the accumulator right after its Up load.
     for subtile in cutlass.range(FUSED_SUBTILES - 1, unroll=1):
-        _fused_pair(subtile, False, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, epilogue_barrier, acc_pipeline,
-                    acc_consumer_state, gate_atom, gate_bf16, up_atom, up_bf16, hidden_atom, hidden_fp8,
-                    hidden_t_atom, hidden_t, d_stages, tile_row, tile_column, is_clamped, swiglu_limit, thread,
-                    scale_words, gate_pairs, up_pairs, hidden_pairs, t_pairs, payload, situ, situ_beta1,
-                    situ_beta2)
-    _fused_pair(Int32(FUSED_SUBTILES - 1), True, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, epilogue_barrier, acc_pipeline,
-                acc_consumer_state, gate_atom, gate_bf16, up_atom, up_bf16, hidden_atom, hidden_fp8,
-                hidden_t_atom, hidden_t, d_stages, tile_row, tile_column, is_clamped, swiglu_limit, thread,
-                scale_words, gate_pairs, up_pairs, hidden_pairs, t_pairs, payload, situ, situ_beta1,
-                situ_beta2)
+        _fused_pair(
+            subtile,
+            False,
+            tiled_copy_t2r,
+            tTR_tAcc,
+            tTR_rAcc,
+            epilogue_barrier,
+            acc_pipeline,
+            acc_consumer_state,
+            gate_atom,
+            gate_bf16,
+            up_atom,
+            up_bf16,
+            hidden_atom,
+            hidden_fp8,
+            hidden_t_atom,
+            hidden_t,
+            d_stages,
+            tile_row,
+            tile_column,
+            is_clamped,
+            swiglu_limit,
+            thread,
+            scale_words,
+            gate_pairs,
+            up_pairs,
+            hidden_pairs,
+            t_pairs,
+            payload,
+            situ,
+            situ_beta1,
+            situ_beta2,
+        )
+    _fused_pair(
+        Int32(FUSED_SUBTILES - 1),
+        True,
+        tiled_copy_t2r,
+        tTR_tAcc,
+        tTR_rAcc,
+        epilogue_barrier,
+        acc_pipeline,
+        acc_consumer_state,
+        gate_atom,
+        gate_bf16,
+        up_atom,
+        up_bf16,
+        hidden_atom,
+        hidden_fp8,
+        hidden_t_atom,
+        hidden_t,
+        d_stages,
+        tile_row,
+        tile_column,
+        is_clamped,
+        swiglu_limit,
+        thread,
+        scale_words,
+        gate_pairs,
+        up_pairs,
+        hidden_pairs,
+        t_pairs,
+        payload,
+        situ,
+        situ_beta1,
+        situ_beta2,
+    )
     acc_consumer_state.advance()
     # The Hidden scale tile in stage 2 once the last pair's Gate store has read it (its Up and Hidden stores,
     # the two newest groups, may still be reading): a row's four blocks are its four pairs.  It leaves through a
@@ -817,13 +984,39 @@ def store_acc_fused_swiglu(collective, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, gate_
 
 
 @cute.jit
-def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool], tiled_copy_t2r, tTR_tAcc, tTR_rAcc,
-                             epilogue_barrier, acc_pipeline, acc_consumer_state, gate_atom, gate_fp8, up_atom, up_fp8,
-                             hidden_atom, hidden_fp8, hidden_t_atom, hidden_t, d_stages: cute.Pointer, tile_row: Int32,
-                             tile_column: Int32, is_clamped: cutlass.Constexpr[bool], swiglu_limit: Float32,
-                             thread: Int32, scale_words: cute.Tensor, gate_pairs: cute.Tensor, up_pairs: cute.Tensor,
-                             hidden_pairs: cute.Tensor, t_pairs: cute.Tensor, payload: cute.Tensor,
-                             situ: cutlass.Constexpr[bool] = False, situ_beta1=None, situ_beta2=None) -> None:
+def _fused_pair_e4m3_context(
+    subtile: Int32,
+    release_acc: cutlass.Constexpr[bool],
+    tiled_copy_t2r,
+    tTR_tAcc,
+    tTR_rAcc,
+    epilogue_barrier,
+    acc_pipeline,
+    acc_consumer_state,
+    gate_atom,
+    gate_fp8,
+    up_atom,
+    up_fp8,
+    hidden_atom,
+    hidden_fp8,
+    hidden_t_atom,
+    hidden_t,
+    d_stages: cute.Pointer,
+    tile_row: Int32,
+    tile_column: Int32,
+    is_clamped: cutlass.Constexpr[bool],
+    swiglu_limit: Float32,
+    thread: Int32,
+    scale_words: cute.Tensor,
+    gate_pairs: cute.Tensor,
+    up_pairs: cute.Tensor,
+    hidden_pairs: cute.Tensor,
+    t_pairs: cute.Tensor,
+    payload: cute.Tensor,
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+) -> None:
     """One 32-column pair of the fused epilogue: Gate subtile ``subtile`` and Up subtile
     ``subtile + 4`` to BF16 and their e4m3 context, then Hidden = SwiGLU of the two BF16 values,
     quantized in the normal layout (this thread's row: one 32-element block) and the transposed
@@ -839,8 +1032,7 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
     ctx_tile = cute.make_tensor(cute.recast_ptr(stage_ctx, dtype=Float8E4M3FN), tile_layout)
     hidden_tile = cute.make_tensor(cute.recast_ptr(stage_fp8, dtype=Float8E4M3FN), tile_layout)
     ht_layout = hidden_t_smem_layout()
-    hidden_t_tile = cute.make_tensor(
-        cute.recast_ptr(stage_fp8 + FUSED_HIDDEN_T_OFFSET, ht_layout.inner, dtype=Float8E4M3FN), ht_layout.outer)
+    hidden_t_tile = cute.make_tensor(cute.recast_ptr(stage_fp8 + FUSED_HIDDEN_T_OFFSET, ht_layout.inner, dtype=Float8E4M3FN), ht_layout.outer)
     row_offset = thread * Int32(EPILOGUE_N)
     swap_half = (thread >> Int32(2)) & Int32(1)
     shift = (subtile & Int32(3)) * Int32(8)
@@ -859,8 +1051,7 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
-        store_tile(gate_atom, gate_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(gate_atom, gate_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
     # --- Up: the same, after the Gate context store has read the stage ---
     cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile + Int32(FUSED_SUBTILES))], tTR_rAcc)
@@ -879,8 +1070,7 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
-        store_tile(up_atom, up_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(up_atom, up_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
     # --- Hidden = SwiGLU(Gate BF16, Up BF16) -> BF16, computed on the BF16-rounded values ---
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
@@ -895,8 +1085,9 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
             gate_high = cute.arch.fmin(gate_high, limit)
             up_low = cute.arch.fmin(cute.arch.fmax(up_low, -limit), limit)
             up_high = cute.arch.fmin(cute.arch.fmax(up_high, -limit), limit)
-        hidden_pairs[pair] = cvt_bf16x2(glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2),
-                                        glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2))
+        hidden_pairs[pair] = cvt_bf16x2(
+            glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2), glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2)
+        )
     # Normal layout: this thread's row, these 32 columns are one block.  The previous pair's Hidden
     # stores have read stage 1 (the wait above covered every pending group).
     scale_words[2] = scale_words[2] | (quantize_pairs(hidden_pairs, payload) << shift)
@@ -907,15 +1098,18 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
     staging_row = stage_bf16 + thread * Int32(2 * EPILOGUE_N)
     staging_swizzle = (thread >> Int32(1)) & Int32(3)
     for chunk in cutlass.range_constexpr(4):
-        store_shared_v4(staging_row + ((Int32(chunk) ^ staging_swizzle) << Int32(4)),
-                        hidden_pairs[4 * chunk].bitcast(Int32), hidden_pairs[4 * chunk + 1].bitcast(Int32),
-                        hidden_pairs[4 * chunk + 2].bitcast(Int32), hidden_pairs[4 * chunk + 3].bitcast(Int32))
+        store_shared_v4(
+            staging_row + ((Int32(chunk) ^ staging_swizzle) << Int32(4)),
+            hidden_pairs[4 * chunk].bitcast(Int32),
+            hidden_pairs[4 * chunk + 1].bitcast(Int32),
+            hidden_pairs[4 * chunk + 2].bitcast(Int32),
+            hidden_pairs[4 * chunk + 3].bitcast(Int32),
+        )
     named_barrier_sync_unaligned(epilogue_barrier)
     # Transposed layout: thread t quantizes Hidden column (t % 32) over its warp's 32 rows (one
     # block of hidden_t's row ``32 * subtile + t % 32``), the block division of ``quantize_tile``.  The
     # staging is read through a tensor view (ordinary loads the barrier orders).
-    staging_halves = cute.make_tensor(cute.recast_ptr(stage_bf16, dtype=Uint16),
-                                      cute.make_layout((CTA_M * EPILOGUE_N,)))
+    staging_halves = cute.make_tensor(cute.recast_ptr(stage_bf16, dtype=Uint16), cute.make_layout((CTA_M * EPILOGUE_N,)))
     column = thread & Int32(EPILOGUE_N - 1)
     row_group = thread >> Int32(5)
     column_chunk = column >> Int32(3)
@@ -933,34 +1127,53 @@ def _fused_pair_e4m3_context(subtile: Int32, release_acc: cutlass.Constexpr[bool
     t_row = stage_fp8 + FUSED_HIDDEN_T_OFFSET + (column << Int32(7))
     for half in cutlass.range_constexpr(2):
         chunk_index = (row_group * Int32(2) + Int32(half)) ^ (column & Int32(7))
-        store_shared_v4(t_row + (chunk_index << Int32(4)), payload[4 * half], payload[4 * half + 1],
-                        payload[4 * half + 2], payload[4 * half + 3])
+        store_shared_v4(t_row + (chunk_index << Int32(4)), payload[4 * half], payload[4 * half + 1], payload[4 * half + 2], payload[4 * half + 3])
     # Scale byte of hidden_t row r = 32 * subtile + column, block row_group:
     # (r % 32) * 16 + (r / 32) * 4 + block = column * 16 + subtile * 4 + row_group.
-    store_shared_u8(stage_ctx + E4M3_CONTEXT_HIDDEN_T_SC_OFFSET + column * Int32(16) + subtile * Int32(4) + row_group,
-                    scale_byte)
+    store_shared_u8(stage_ctx + E4M3_CONTEXT_HIDDEN_T_SC_OFFSET + column * Int32(16) + subtile * Int32(4) + row_group, scale_byte)
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
-        store_tile(hidden_atom, hidden_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), hidden_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(hidden_atom, hidden_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), hidden_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
-        store_tile(hidden_t_atom, hidden_t, (HIDDEN_T_TILE_ROWS, QUANT_TILE), (column_tile, tile_row), hidden_t_tile,
-                   cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
+        store_tile(
+            hidden_t_atom, hidden_t, (HIDDEN_T_TILE_ROWS, QUANT_TILE), (column_tile, tile_row), hidden_t_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST)
+        )
         cute.arch.cp_async_bulk_commit_group()
 
 
 @cute.jit
-def store_acc_fused_swiglu_e4m3_context(collective, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, gate_atom: cute.CopyAtom,
-                                        gate_fp8: cute.Tensor, gate_scales: cute.Pointer, up_atom: cute.CopyAtom,
-                                        up_fp8: cute.Tensor, up_scales: cute.Pointer, hidden_atom: cute.CopyAtom,
-                                        hidden_fp8: cute.Tensor, hidden_scales: cute.Pointer,
-                                        hidden_t_atom: cute.CopyAtom, hidden_t: cute.Tensor,
-                                        hidden_t_scales: cute.Pointer, scale_columns: Int32, scale_t_columns: Int32,
-                                        d_stages: cute.Pointer, tile_row: Int32, tile_column: Int32,
-                                        is_clamped: cutlass.Constexpr[bool], swiglu_limit: Float32, acc_pipeline,
-                                        acc_consumer_state, thread: Int32, situ: cutlass.Constexpr[bool] = False,
-                                        situ_beta1=None, situ_beta2=None):
+def store_acc_fused_swiglu_e4m3_context(
+    collective,
+    tiled_copy_t2r,
+    tTR_tAcc,
+    tTR_rAcc,
+    gate_atom: cute.CopyAtom,
+    gate_fp8: cute.Tensor,
+    gate_scales: cute.Pointer,
+    up_atom: cute.CopyAtom,
+    up_fp8: cute.Tensor,
+    up_scales: cute.Pointer,
+    hidden_atom: cute.CopyAtom,
+    hidden_fp8: cute.Tensor,
+    hidden_scales: cute.Pointer,
+    hidden_t_atom: cute.CopyAtom,
+    hidden_t: cute.Tensor,
+    hidden_t_scales: cute.Pointer,
+    scale_columns: Int32,
+    scale_t_columns: Int32,
+    d_stages: cute.Pointer,
+    tile_row: Int32,
+    tile_column: Int32,
+    is_clamped: cutlass.Constexpr[bool],
+    swiglu_limit: Float32,
+    acc_pipeline,
+    acc_consumer_state,
+    thread: Int32,
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+):
     """The fused routed Gate/Up + SwiGLU epilogue of the MXFP8 forward.
 
     The accumulator holds this CTA's 128 rows x (Gate 128 columns | Up 128 columns) of one 128-column
@@ -987,16 +1200,72 @@ def store_acc_fused_swiglu_e4m3_context(collective, tiled_copy_t2r, tTR_tAcc, tT
     # unroll=1: one copy of the pair body for pairs 0-2, a second for the last pair,
     # which releases the accumulator right after its Up load.
     for subtile in cutlass.range(FUSED_SUBTILES - 1, unroll=1):
-        _fused_pair_e4m3_context(subtile, False, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, epilogue_barrier,
-                                 acc_pipeline, acc_consumer_state, gate_atom, gate_fp8, up_atom, up_fp8, hidden_atom,
-                                 hidden_fp8, hidden_t_atom, hidden_t, d_stages, tile_row, tile_column, is_clamped,
-                                 swiglu_limit, thread, scale_words, gate_pairs, up_pairs, hidden_pairs, t_pairs,
-                                 payload, situ, situ_beta1, situ_beta2)
-    _fused_pair_e4m3_context(Int32(FUSED_SUBTILES - 1), True, tiled_copy_t2r, tTR_tAcc, tTR_rAcc, epilogue_barrier,
-                             acc_pipeline, acc_consumer_state, gate_atom, gate_fp8, up_atom, up_fp8, hidden_atom,
-                             hidden_fp8, hidden_t_atom, hidden_t, d_stages, tile_row, tile_column, is_clamped,
-                             swiglu_limit, thread, scale_words, gate_pairs, up_pairs, hidden_pairs, t_pairs, payload,
-                             situ, situ_beta1, situ_beta2)
+        _fused_pair_e4m3_context(
+            subtile,
+            False,
+            tiled_copy_t2r,
+            tTR_tAcc,
+            tTR_rAcc,
+            epilogue_barrier,
+            acc_pipeline,
+            acc_consumer_state,
+            gate_atom,
+            gate_fp8,
+            up_atom,
+            up_fp8,
+            hidden_atom,
+            hidden_fp8,
+            hidden_t_atom,
+            hidden_t,
+            d_stages,
+            tile_row,
+            tile_column,
+            is_clamped,
+            swiglu_limit,
+            thread,
+            scale_words,
+            gate_pairs,
+            up_pairs,
+            hidden_pairs,
+            t_pairs,
+            payload,
+            situ,
+            situ_beta1,
+            situ_beta2,
+        )
+    _fused_pair_e4m3_context(
+        Int32(FUSED_SUBTILES - 1),
+        True,
+        tiled_copy_t2r,
+        tTR_tAcc,
+        tTR_rAcc,
+        epilogue_barrier,
+        acc_pipeline,
+        acc_consumer_state,
+        gate_atom,
+        gate_fp8,
+        up_atom,
+        up_fp8,
+        hidden_atom,
+        hidden_fp8,
+        hidden_t_atom,
+        hidden_t,
+        d_stages,
+        tile_row,
+        tile_column,
+        is_clamped,
+        swiglu_limit,
+        thread,
+        scale_words,
+        gate_pairs,
+        up_pairs,
+        hidden_pairs,
+        t_pairs,
+        payload,
+        situ,
+        situ_beta1,
+        situ_beta2,
+    )
     acc_consumer_state.advance()
     # The three normal scale tiles (a row's four blocks are its four pairs); the transposed one was
     # filled byte by byte above.  All four leave through 512 B bulk copies.
@@ -1008,14 +1277,18 @@ def store_acc_fused_swiglu_e4m3_context(collective, tiled_copy_t2r, tTR_tAcc, tT
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
         normal_index = (Int64(tile_row) * Int64(scale_columns) + Int64(tile_column)) * Int64(SF_TILE_BYTES)
-        for offset, scales in ((E4M3_CONTEXT_GATE_SC_OFFSET, gate_scales), (E4M3_CONTEXT_UP_SC_OFFSET, up_scales),
-                               (E4M3_CONTEXT_HIDDEN_SC_OFFSET, hidden_scales)):
+        for offset, scales in (
+            (E4M3_CONTEXT_GATE_SC_OFFSET, gate_scales),
+            (E4M3_CONTEXT_UP_SC_OFFSET, up_scales),
+            (E4M3_CONTEXT_HIDDEN_SC_OFFSET, hidden_scales),
+        ):
             tma_store_1d_raw(scales.toint() + normal_index, stage_ctx + offset, Int32(SF_TILE_BYTES))
             cute.arch.cp_async_bulk_commit_group()
         tma_store_1d_raw(
-            hidden_t_scales.toint()
-            + (Int64(tile_column) * Int64(scale_t_columns) + Int64(tile_row)) * Int64(SF_TILE_BYTES),
-            stage_ctx + E4M3_CONTEXT_HIDDEN_T_SC_OFFSET, Int32(SF_TILE_BYTES))
+            hidden_t_scales.toint() + (Int64(tile_column) * Int64(scale_t_columns) + Int64(tile_row)) * Int64(SF_TILE_BYTES),
+            stage_ctx + E4M3_CONTEXT_HIDDEN_T_SC_OFFSET,
+            Int32(SF_TILE_BYTES),
+        )
         cute.arch.cp_async_bulk_commit_group()
         cute.arch.cp_async_bulk_wait_group(0, read=True)
     named_barrier_sync_unaligned(pipeline.NamedBarrier(barrier_id=D_STORE_TAIL_BARRIER_ID, num_threads=128))

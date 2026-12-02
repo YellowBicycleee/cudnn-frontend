@@ -2324,8 +2324,9 @@ class CuteMoKPlan:
         thirteen with ``config.gate_up_context="mxfp8"`` (x_routed_t, x_routed_sc_t, gate_shared,
         gate_routed_fp8, gate_routed_sc, up_shared, up_routed_fp8, up_routed_sc, hidden_shared, hidden_routed_t,
         hidden_routed_sc_t, y_shared, y_routed) and eleven with ``"bf16"`` (one BF16 gate_routed / up_routed
-        each, no scales); e4m3, uint8 scale tiles or BF16.  None where a routed-only layer has no shared
-        output.  A plan with the shared output gate appends G's BF16 [num_local_tokens, 1] buffer."""
+        each, no scales; hidden_routed_t and hidden_routed_sc_t are left unwritten by the forward and filled
+        by the backward's fused SwiGLU epilogue); e4m3, uint8 scale tiles or BF16.  None where a routed-only
+        layer has no shared output.  A plan with the shared output gate appends G's BF16 [num_local_tokens, 1] buffer."""
         key = ("forward", config, num_local_tokens)
         result = self._shapes.get(key)
         if result is not None:

@@ -50,10 +50,21 @@ SF_TILE_BYTES = 512
 
 
 @cute.jit
-def compute_e4m3_context(d_hidden: cute.Pointer, gate: cute.Pointer, up: cute.Pointer, gate_scales: cute.Pointer,
-                         up_scales: cute.Pointer, d_up_staging: cute.Pointer, thread: Int32, inverse_weight: Float32,
-                         limit: Float32, clamped: cutlass.Constexpr[bool], situ: cutlass.Constexpr[bool] = False,
-                         situ_beta1=None, situ_beta2=None) -> Float32:
+def compute_e4m3_context(
+    d_hidden: cute.Pointer,
+    gate: cute.Pointer,
+    up: cute.Pointer,
+    gate_scales: cute.Pointer,
+    up_scales: cute.Pointer,
+    d_up_staging: cute.Pointer,
+    thread: Int32,
+    inverse_weight: Float32,
+    limit: Float32,
+    clamped: cutlass.Constexpr[bool],
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+) -> Float32:
     """``gate_up_context="mxfp8"``: ``gate`` / ``up`` are e4m3 tiles (128 B rows) with their
     512 B scale tiles, dequantized here; the e4m3 d_gate / d_up go back over gate / up, the scale bytes over
     the input scale tiles, BF16 d_gate over d_hidden and BF16 d_up over ``d_up_staging`` (the transposed
@@ -68,10 +79,8 @@ def compute_e4m3_context(d_hidden: cute.Pointer, gate: cute.Pointer, up: cute.Po
     half = thread >> Int32(7)
     gate_words = cute.make_tensor(cute.recast_ptr(gate, dtype=Int32), cute.make_layout((FP8_TILE_BYTES // 4,)))
     up_words = cute.make_tensor(cute.recast_ptr(up, dtype=Int32), cute.make_layout((FP8_TILE_BYTES // 4,)))
-    d_hidden_words = cute.make_tensor(cute.recast_ptr(d_hidden, dtype=Uint32),
-                                      cute.make_layout((BF16_TILE_BYTES // 4,)))
-    d_up_words = cute.make_tensor(cute.recast_ptr(d_up_staging, dtype=Uint32),
-                                  cute.make_layout((BF16_TILE_BYTES // 4,)))
+    d_hidden_words = cute.make_tensor(cute.recast_ptr(d_hidden, dtype=Uint32), cute.make_layout((BF16_TILE_BYTES // 4,)))
+    d_up_words = cute.make_tensor(cute.recast_ptr(d_up_staging, dtype=Uint32), cute.make_layout((BF16_TILE_BYTES // 4,)))
     # The row's packed scale word: byte (row % 32) * 16 + (row / 32) * 4 of the 512 B tile.
     scale_word = (row & Int32(31)) * Int32(4) + (row >> Int32(5))
     gate_scale_words = cute.make_tensor(cute.recast_ptr(gate_scales, dtype=Int32), cute.make_layout((128,)))
@@ -110,15 +119,14 @@ def compute_e4m3_context(d_hidden: cute.Pointer, gate: cute.Pointer, up: cute.Po
             d_hidden_low = (bits << Uint32(16)).bitcast(Float32)
             d_hidden_high = (bits & Uint32(0xFFFF0000)).bitcast(Float32)
             d_gate_low, d_up_low, hidden_low = glu_backward(
-                gate_values[2 * pair], up_values[2 * pair], d_hidden_low, limit, clamped,
-                situ, situ_beta1, situ_beta2)
+                gate_values[2 * pair], up_values[2 * pair], d_hidden_low, limit, clamped, situ, situ_beta1, situ_beta2
+            )
             d_gate_high, d_up_high, hidden_high = glu_backward(
-                gate_values[2 * pair + 1], up_values[2 * pair + 1], d_hidden_high, limit, clamped,
-                situ, situ_beta1, situ_beta2)
+                gate_values[2 * pair + 1], up_values[2 * pair + 1], d_hidden_high, limit, clamped, situ, situ_beta1, situ_beta2
+            )
             d_gate_pairs[pair] = cvt_bf16x2(d_gate_low, d_gate_high)
             d_up_pairs[pair] = cvt_bf16x2(d_up_low, d_up_high)
-            partial = router_partial(partial, inverse_weight, d_hidden_low, d_hidden_high,
-                                     hidden_low, hidden_high)
+            partial = router_partial(partial, inverse_weight, d_hidden_low, d_hidden_high, hidden_low, hidden_high)
         # Block 2p + parity's scale byte goes to byte ``parity`` of the pair.
         d_gate_scale_pair = d_gate_scale_pair | (quantize_pairs(d_gate_pairs, d_gate_payload) << (parity << Int32(3)))
         d_up_scale_pair = d_up_scale_pair | (quantize_pairs(d_up_pairs, d_up_payload) << (parity << Int32(3)))
@@ -139,17 +147,21 @@ def compute_e4m3_context(d_hidden: cute.Pointer, gate: cute.Pointer, up: cute.Po
 
 
 @cute.jit
-def transpose(d_gate_bf16: cute.Pointer, d_up_bf16: cute.Pointer, d_gate_t: cute.Pointer,
-              d_gate_sc_t: cute.Pointer, d_up_t: cute.Pointer, d_up_sc_t: cute.Pointer, thread: Int32) -> None:
+def transpose(
+    d_gate_bf16: cute.Pointer,
+    d_up_bf16: cute.Pointer,
+    d_gate_t: cute.Pointer,
+    d_gate_sc_t: cute.Pointer,
+    d_up_t: cute.Pointer,
+    d_up_sc_t: cute.Pointer,
+    thread: Int32,
+) -> None:
     """The transposed quantization (``quantize_tile``) of the BF16 d_gate tile by threads 0-127
     and of the BF16 d_up tile by threads 128-255."""
     if thread < Int32(QUANT_TILE):
         quantize_tile(d_gate_bf16, d_gate_t, d_gate_sc_t, d_gate_t, d_gate_sc_t, thread, QUANT_TILE, False, True)
     else:
-        quantize_tile(d_up_bf16, d_up_t, d_up_sc_t, d_up_t, d_up_sc_t, thread - Int32(QUANT_TILE), QUANT_TILE,
-                      False, True)
-
-
+        quantize_tile(d_up_bf16, d_up_t, d_up_sc_t, d_up_t, d_up_sc_t, thread - Int32(QUANT_TILE), QUANT_TILE, False, True)
 
 
 # ---- the routed SwiGLU backward fused into the routed Down dgrad epilogue (BF16 Gate / Up context) ----
@@ -173,17 +185,21 @@ DSWIGLU_STAGING_BYTES = 3 * DSWIGLU_WARP_TILE_BYTES
 def _tmem_store_32x32b_x16(address: Int32, words: list, *, loc=None, ip=None) -> None:
     """``tcgen05.st.sync.aligned.32x32b.x16.b32``: the warp's 32 TMEM lanes, 16 columns from ``address``."""
     llvm.inline_asm(
-        None, [Int32(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
-        "tcgen05.st.sync.aligned.32x32b.x16.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, "
-        "$14, $15, $16};",
-        "r" + ",r" * 16, has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+        None,
+        [Int32(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
+        "tcgen05.st.sync.aligned.32x32b.x16.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, " "$14, $15, $16};",
+        "r" + ",r" * 16,
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def _tmem_wait_store(*, loc=None, ip=None) -> None:
     """``tcgen05.wait::st.sync.aligned``: this thread's TMEM stores are complete."""
-    llvm.inline_asm(None, [], "tcgen05.wait::st.sync.aligned;", "~{memory}", has_side_effects=True, asm_dialect=0,
-                    loc=loc, ip=ip)
+    llvm.inline_asm(None, [], "tcgen05.wait::st.sync.aligned;", "~{memory}", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -191,10 +207,16 @@ def _tmem_load_32x32b_x16(address: Int32, *, loc=None, ip=None) -> list:
     """``tcgen05.ld.sync.aligned.32x32b.x16.b32`` and its ``wait::ld`` in one asm block: 16 columns of the
     thread's lane from ``address``."""
     result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 16), [Int32(address).ir_value(loc=loc, ip=ip)],
+        llvm.StructType.get_literal([T.i32()] * 16),
+        [Int32(address).ir_value(loc=loc, ip=ip)],
         "tcgen05.ld.sync.aligned.32x32b.x16.b32 {$0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, "
         "$15}, [$16];\ntcgen05.wait::ld.sync.aligned;",
-        "=r," * 16 + "r,~{memory}", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+        "=r," * 16 + "r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
     return [Uint32(llvm.extractvalue(T.i32(), result, [k], loc=loc, ip=ip)) for k in range(16)]
 
 
@@ -202,17 +224,31 @@ def _tmem_load_32x32b_x16(address: Int32, *, loc=None, ip=None) -> list:
 def _load_global_v4(address: Int64, *, loc=None, ip=None) -> list:
     """``ld.global.v4.b32`` (16 B); a side effect, so it stays after the caller's readiness wait."""
     result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4), [Int64(address).ir_value(loc=loc, ip=ip)],
-        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,l,~{memory}", has_side_effects=True,
-        asm_dialect=0, loc=loc, ip=ip)
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
     return [Uint32(llvm.extractvalue(T.i32(), result, [k], loc=loc, ip=ip)) for k in range(4)]
 
 
 @dsl_user_op
 def _store_global_b32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
     """``st.global.b32``: one row's scale word (its four block scale bytes)."""
-    llvm.inline_asm(None, [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
-                    "st.global.b32 [$0], $1;", "l,r,~{memory}", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
+        "st.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @cute.jit
@@ -234,12 +270,32 @@ def _row_block_amax(pairs: cute.Tensor) -> Float32:
 
 
 @cute.jit
-def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_consumer_state, acc_tmem: Int32,
-                      thread: Int32, epilogue_barrier, staging: cute.Pointer, local_row0: Int32, token0: Int32,
-                      tile_column: Int32, intermediate_size: Int32, macrobatch_size: Int32, outputs: list,
-                      router_weights: cute.Tensor, schedule_peer_rank: cute.Tensor, d_router_partials: cute.Tensor,
-                      waits: list, limit: Float32, clamped: cutlass.Constexpr[bool],
-                      situ: cutlass.Constexpr[bool] = False, situ_beta1=None, situ_beta2=None):
+def store_acc_dswiglu(
+    tiled_copy_t2r,
+    tTR_tAcc,
+    tTR_rAcc,
+    acc_pipeline,
+    acc_consumer_state,
+    acc_tmem: Int32,
+    thread: Int32,
+    epilogue_barrier,
+    staging: cute.Pointer,
+    local_row0: Int32,
+    token0: Int32,
+    tile_column: Int32,
+    intermediate_size: Int32,
+    macrobatch_size: Int32,
+    outputs: list,
+    router_weights: cute.Tensor,
+    schedule_peer_rank: cute.Tensor,
+    d_router_partials: cute.Tensor,
+    waits: list,
+    limit: Float32,
+    clamped: cutlass.Constexpr[bool],
+    situ: cutlass.Constexpr[bool] = False,
+    situ_beta1=None,
+    situ_beta2=None,
+):
     """The routed Down dgrad epilogue with the SwiGLU backward fused in (BF16 Gate / Up context), the BF16
     backward's and Mega MoE's structure: dH never leaves the kernel.  Thread ``t`` (0-127) owns tile row ``t``
     (token ``local_row0 + t`` of the macrobatch, ``token0 + t`` of the schedule) and its 256 columns
@@ -264,10 +320,8 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
     stores fenced against the async proxy (the GEMMs' TMA loads read them) and an epilogue barrier: the caller's
     readiness arrival follows, and the next epilogue may write the staging tiles.
     """
-    (d_gate, d_up, d_gate_sc, d_up_sc, d_gate_t, d_up_t, hidden_t, d_gate_sc_t, d_up_sc_t, hidden_sc_t, gate,
-     up) = outputs
-    (replayed_gate_up_ready, context_index, context_is_replay, reverse_dispatch_done, generation,
-     minibatches_per_macrobatch, reverse_dispatch_required) = waits
+    d_gate, d_up, d_gate_sc, d_up_sc, d_gate_t, d_up_t, hidden_t, d_gate_sc_t, d_up_sc_t, hidden_sc_t, gate, up = outputs
+    replayed_gate_up_ready, context_index, context_is_replay, reverse_dispatch_done, generation, minibatches_per_macrobatch, reverse_dispatch_required = waits
     lane = thread & Int32(31)
     warp = thread >> Int32(5)
     local_token = local_row0 + thread
@@ -281,7 +335,7 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         if thread == Int32(0):
             _counter_wait_gpu(replayed_gate_up_ready, context_index, Int32(4))
         named_barrier_sync_unaligned(epilogue_barrier)
-    row_offset = (Int64(local_token) * Int64(intermediate_size) + Int64(first_column))
+    row_offset = Int64(local_token) * Int64(intermediate_size) + Int64(first_column)
     gate_row = gate.iterator.toint() + row_offset * Int64(2)
     up_row = up.iterator.toint() + row_offset * Int64(2)
     gate_next = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
@@ -296,7 +350,8 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         cute.arch.fence_view_async_tmem_load()
         _tmem_store_32x32b_x16(
             lane_tmem + Int32(DSWIGLU_STAGE_TMEM_COLUMN + 16 * subtile + DSWIGLU_STAGE_TMEM_GAP * (subtile // 4)),
-            [cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1]) for pair in range(PAIRS_PER_BLOCK)])
+            [cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1]) for pair in range(PAIRS_PER_BLOCK)],
+        )
     _tmem_wait_store()
     with cute.arch.elect_one():
         acc_pipeline.consumer_release(acc_consumer_state)
@@ -327,8 +382,9 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         if subtile + Int32(1) < subtiles:
             _load_context_block(gate_row + Int64((subtile + Int32(1)) * Int32(2 * BLOCK_ELEMENTS)), gate_next)
             _load_context_block(up_row + Int64((subtile + Int32(1)) * Int32(2 * BLOCK_ELEMENTS)), up_next)
-        words = _tmem_load_32x32b_x16(lane_tmem + Int32(DSWIGLU_STAGE_TMEM_COLUMN) + subtile * Int32(16)
-                                      + (subtile >> Int32(2)) * Int32(DSWIGLU_STAGE_TMEM_GAP))
+        words = _tmem_load_32x32b_x16(
+            lane_tmem + Int32(DSWIGLU_STAGE_TMEM_COLUMN) + subtile * Int32(16) + (subtile >> Int32(2)) * Int32(DSWIGLU_STAGE_TMEM_GAP)
+        )
         for k in cutlass.range_constexpr(PAIRS_PER_BLOCK):
             dh[k] = words[k]
         for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
@@ -339,10 +395,8 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
             gate_high = (gate_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
             up_low = (up_pairs[pair] << Uint32(16)).bitcast(Float32)
             up_high = (up_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
-            d_gate_low, d_up_low, hidden_low = glu_backward(
-                gate_low, up_low, d_hidden_low * weight, limit, clamped, situ, situ_beta1, situ_beta2)
-            d_gate_high, d_up_high, hidden_high = glu_backward(
-                gate_high, up_high, d_hidden_high * weight, limit, clamped, situ, situ_beta1, situ_beta2)
+            d_gate_low, d_up_low, hidden_low = glu_backward(gate_low, up_low, d_hidden_low * weight, limit, clamped, situ, situ_beta1, situ_beta2)
+            d_gate_high, d_up_high, hidden_high = glu_backward(gate_high, up_high, d_hidden_high * weight, limit, clamped, situ, situ_beta1, situ_beta2)
             d_gate_pairs[pair] = cvt_bf16x2(d_gate_low, d_gate_high)
             d_up_pairs[pair] = cvt_bf16x2(d_up_low, d_up_high)
             hidden_pairs[pair] = cvt_bf16x2(hidden_low * weight, hidden_high * weight)
@@ -350,8 +404,7 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         column0 = first_column + subtile * Int32(BLOCK_ELEMENTS)
         # Row blocks: d_gate and d_up, one 32-element block each (the thread's row).
         shift = (subtile & Int32(3)) << Int32(3)
-        gate_byte, gate_words = _encode_words([d_gate_pairs[k] for k in range(PAIRS_PER_BLOCK)],
-                                              _row_block_amax(d_gate_pairs))
+        gate_byte, gate_words = _encode_words([d_gate_pairs[k] for k in range(PAIRS_PER_BLOCK)], _row_block_amax(d_gate_pairs))
         up_byte, up_words = _encode_words([d_up_pairs[k] for k in range(PAIRS_PER_BLOCK)], _row_block_amax(d_up_pairs))
         row_address = Int64(local_token) * Int64(intermediate_size) + Int64(column0)
         _store_global_v8(d_gate.iterator.toint() + row_address, gate_words)
@@ -360,8 +413,7 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         up_scale_word = up_scale_word | (up_byte << shift)
         if (subtile & Int32(3)) == Int32(3):
             # The row's scale word of this 128-column block: byte (row % 32) * 16 + (row / 32) * 4 of its tile.
-            scale_address = ((Int64(row_tile) * Int64(tiles_i) + Int64(column0 >> Int32(7))) * Int64(SF_TILE_BYTES)
-                             + Int64(lane * Int32(16) + warp * Int32(4)))
+            scale_address = (Int64(row_tile) * Int64(tiles_i) + Int64(column0 >> Int32(7))) * Int64(SF_TILE_BYTES) + Int64(lane * Int32(16) + warp * Int32(4))
             _store_global_b32(d_gate_sc.iterator.toint() + scale_address, gate_scale_word)
             _store_global_b32(d_up_sc.iterator.toint() + scale_address, up_scale_word)
             gate_scale_word = Int32(0)
@@ -373,34 +425,38 @@ def store_acc_dswiglu(tiled_copy_t2r, tTR_tAcc, tTR_rAcc, acc_pipeline, acc_cons
         for job in cutlass.range_constexpr(3):
             source = (d_gate_pairs, d_up_pairs, hidden_pairs)[job]
             for chunk in cutlass.range_constexpr(4):
-                _store_shared_v4_words(write_row + Int32(job * DSWIGLU_WARP_TILE_BYTES)
-                                       + ((Int32(chunk) ^ write_swizzle) << Int32(4)),
-                                       [source[4 * chunk + k] for k in range(4)])
+                _store_shared_v4_words(
+                    write_row + Int32(job * DSWIGLU_WARP_TILE_BYTES) + ((Int32(chunk) ^ write_swizzle) << Int32(4)), [source[4 * chunk + k] for k in range(4)]
+                )
         cute.arch.sync_warp()
         feature = column0 + column_lane
         for job in cutlass.range_constexpr(3):
             registers = []
             for x in cutlass.range_constexpr(4):
-                registers.extend(_ldmatrix_x4_trans(
-                    stage + Int32(job * DSWIGLU_WARP_TILE_BYTES) + (Int32(8 * x) + read_row) * Int32(2 * BLOCK_ELEMENTS)
-                    + (read_chunk << Int32(4))))
+                registers.extend(
+                    _ldmatrix_x4_trans(
+                        stage + Int32(job * DSWIGLU_WARP_TILE_BYTES) + (Int32(8 * x) + read_row) * Int32(2 * BLOCK_ELEMENTS) + (read_chunk << Int32(4))
+                    )
+                )
             amax_pair = registers[0]
             for k in cutlass.range_constexpr(1, len(registers)):
                 amax_pair = _abs_max_xorsign_bf16x2(amax_pair, registers[k])
             byte, words = _encode_words(registers, _amax_float(amax_pair))
-            _store_global_v8((d_gate_t, d_up_t, hidden_t)[job].iterator.toint()
-                             + Int64(feature) * Int64(macrobatch_size) + Int64(local_row0 + warp * Int32(32)), words)
-            _store_global_u8((d_gate_sc_t, d_up_sc_t, hidden_sc_t)[job].iterator.toint()
-                             + (Int64(feature >> Int32(7)) * Int64(tiles_m) + Int64(row_tile)) * Int64(SF_TILE_BYTES)
-                             + Int64((feature & Int32(31)) * Int32(16) + ((feature & Int32(127)) >> Int32(5)) * Int32(4)
-                                     + warp), byte)
+            _store_global_v8(
+                (d_gate_t, d_up_t, hidden_t)[job].iterator.toint() + Int64(feature) * Int64(macrobatch_size) + Int64(local_row0 + warp * Int32(32)), words
+            )
+            _store_global_u8(
+                (d_gate_sc_t, d_up_sc_t, hidden_sc_t)[job].iterator.toint()
+                + (Int64(feature >> Int32(7)) * Int64(tiles_m) + Int64(row_tile)) * Int64(SF_TILE_BYTES)
+                + Int64((feature & Int32(31)) * Int32(16) + ((feature & Int32(127)) >> Int32(5)) * Int32(4) + warp),
+                byte,
+            )
         cute.arch.sync_warp()  # the staging tiles are rewritten by the next subtile
     acc_consumer_state.advance()
     # The router partials of the slot's minibatch g are read by the pushes of g - mpm's: those first.
     if generation >= minibatches_per_macrobatch:
         if thread == Int32(0):
-            _counter_wait_gpu(reverse_dispatch_done, generation - minibatches_per_macrobatch,
-                              reverse_dispatch_required)
+            _counter_wait_gpu(reverse_dispatch_done, generation - minibatches_per_macrobatch, reverse_dispatch_required)
         named_barrier_sync_unaligned(epilogue_barrier)
     if peer >= Int32(0):
         block = tile_column * Int32(2)

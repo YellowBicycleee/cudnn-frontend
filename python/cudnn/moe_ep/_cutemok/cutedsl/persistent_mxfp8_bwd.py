@@ -68,8 +68,9 @@ from ._arch import TARGET_ARCH, TARGET_CAPABILITY, check_device
 # mega's producer warps read them there (``_persistent_mxfp8_bwd_mega.ROUTED_TMA_POSITIONS``, which asserts this
 # count against its atom positions).
 TENSORMAP_BYTES: Final = 128
-# 2 x (7 + 7): the seven e4m3 A operands (x, dY, d_gate, d_up and the transposed dY, d_gate, d_up), the seven B
-# operands (gate, up, down^T, gate^T, up^T, hidden^T, x^T) and one scale tensor for each of the fourteen.
+# 38 routed descriptors: 14 A/B operands (x, dY, d_gate, d_up, transposed dY/d_gate/d_up; gate, up, down^T,
+# gate^T, up^T, hidden^T, x^T), 14 scale tensors, and 10 D / D_ADD destinations (d_hidden, d_x, gate, up, and the
+# three routed Wgrad store / reduce-add destinations).
 ROUTED_TENSORMAPS: Final = 38
 
 
@@ -582,6 +583,11 @@ def prepare_persistent_mxfp8_bwd_state(
     buffers = {name: buffer(name, shape, kind) for name, shape, kind in specs if name not in supplied}
     if buffers["tensormaps"].data_ptr() % TENSORMAP_BYTES:
         raise RuntimeError("the tensormaps buffer must be 128-byte aligned (the TMA descriptor slots)")
+    if gate_up_context == "bf16":
+        # The BF16-context fused SwiGLU backward stores quantized d_gate/d_up tiles with 32-byte stores (st.global.v8).
+        for fp8_name in ("d_gate_fp8_routed", "d_up_fp8_routed", "d_gate_fp8_t_routed", "d_up_fp8_t_routed"):
+            if buffers[fp8_name].data_ptr() % 32:
+                raise ValueError(f"{fp8_name} must be 32-byte aligned")
     sizes = dict(
         num_local_tokens=num_local_tokens,
         intermediate_size=intermediate_size,
@@ -1145,6 +1151,11 @@ def backward_mxfp8(
         fast = None if x_shared is not None else _FAST_PLANS.get(fast_sources, fast_extra, fast_views)
     except (AttributeError, TypeError, ValueError):
         fast_sources = fast_extra = fast = None
+    if gate_up_context == "bf16":
+        hidden_t = context.get("hidden_fp8_t_routed")
+        if hidden_t is not None and hidden_t.data_ptr() % 32:
+            # The BF16 context's fused SwiGLU backward stores w * Hidden there with 32-byte stores (st.global.v8).
+            raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
     if fast is not None and layouts_match(fast_per_call, fast.layouts, 16):
         state = prepare_persistent_mxfp8_bwd_state(
             num_local_tokens=workspace.num_local_tokens,
@@ -1273,10 +1284,6 @@ def backward_mxfp8(
     ):
         # Addresses are not part of the signature: the ownership and alignment checks stay per call.
         raise ValueError("the workspace pointer lists must own the local buffers and every input " "must be 16-byte aligned")
-    hidden_t = context.get("hidden_fp8_t_routed")
-    if hidden_t is not None and hidden_t.data_ptr() % 32:
-        # The BF16 context's SwiGLU backward stores w * Hidden there with 32-byte stores (st.global.v8).
-        raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
     device_index = workspace.device.index if workspace.device.index is not None else _current_device_index()
     if _current_device_index() != device_index:
         raise RuntimeError("the workspace CUDA device must be current")
